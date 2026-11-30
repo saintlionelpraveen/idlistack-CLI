@@ -110,6 +110,12 @@ func TestDetectAndPrepareDockerfile(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(monoDir, "client"), 0755)
 	_ = os.WriteFile(filepath.Join(monoDir, "client", "package.json"), []byte(`{"name":"client-app","devDependencies":{"vite":"^6.0.0"}}`), 0644)
 	monoDf, _ := generateDockerfileFromPlan(monoDir, &buildplan.Plan{Provider: "node", Runtime: "24.22.3", Port: 3000, BuildCmd: "npm run build", StartCmd: "npm start"})
+	if !strings.Contains(monoDf, "FROM node:24-trixie-slim") {
+		t.Fatalf("expected node:24-trixie-slim for Node 24 native GLIBC compatibility, got:\n%s", monoDf)
+	}
+	if legacyImg := resolveNodeBaseImage("18.20.0"); legacyImg != "node:18-bookworm-slim" {
+		t.Fatalf("expected Node 18 fallback to bookworm-slim, got %s", legacyImg)
+	}
 	rootIdx := strings.Index(monoDf, "npm ci --include=dev || npm install --include=dev")
 	clientIdx := strings.Index(monoDf, `cd "client" && (npm install --include=dev)`)
 	buildIdx := strings.Index(monoDf, "RUN npm run build")

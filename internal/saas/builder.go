@@ -271,10 +271,18 @@ func normalizeMajorMinor(runtime, def string, majorOnly bool) string {
 	return parts[0] + "." + parts[1]
 }
 
+func resolveNodeBaseImage(runtime string) string {
+	majorStr := normalizeMajorMinor(runtime, "22", true)
+	if major, err := strconv.Atoi(majorStr); err == nil && major > 0 && major < 20 {
+		return "node:" + majorStr + "-bookworm-slim"
+	}
+	return "node:" + majorStr + "-trixie-slim"
+}
+
 func resolveBaseImage(plan *buildplan.Plan) string {
 	switch plan.Provider {
 	case "node":
-		return "node:" + normalizeMajorMinor(plan.Runtime, "22", true) + "-bookworm-slim"
+		return resolveNodeBaseImage(plan.Runtime)
 	case "python":
 		return "python:" + normalizeMajorMinor(plan.Runtime, "3.12", false) + "-slim"
 	case "go":
@@ -294,7 +302,7 @@ func resolveBaseImage(plan *buildplan.Plan) string {
 	case "static", "staticfile":
 		return "nginx:alpine"
 	default:
-		return "node:22-bookworm-slim"
+		return resolveNodeBaseImage("")
 	}
 }
 
@@ -406,7 +414,7 @@ func generateDockerfileFromPlan(projectDir string, plan *buildplan.Plan) (string
 		if hasAnyFile(projectDir, "package.json") {
 			// Node-built SPA (e.g. Vite / React / Vue / Astro) -> static Nginx
 			var df strings.Builder
-			df.WriteString("FROM node:22-bookworm-slim AS builder\nWORKDIR /app\nCOPY . .\n")
+			df.WriteString(fmt.Sprintf("FROM %s AS builder\nWORKDIR /app\nCOPY . .\n", resolveNodeBaseImage(plan.Runtime)))
 			appendNodeInstallSteps(&df, projectDir)
 			if hasAnyFile(projectDir, "pnpm-lock.yaml") {
 				df.WriteString("RUN pnpm run build\n")
