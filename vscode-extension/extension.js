@@ -19,7 +19,7 @@ function getConfig() {
     const cfg = vscode.workspace.getConfiguration('idlistack');
     const mode = cfg.get('mode') || 'cloud';
     const cloudUrl = (cfg.get('cloudUrl') || 'https://16.179.218.223.sslip.io').replace(/\/+$/, '');
-    const frappeUrl = (cfg.get('frappeUrl') || 'http://localhost:8000').replace(/\/+$/, '');
+    const frappeUrl = (cfg.get('frappeUrl') || 'http://frappe.localhost').replace(/\/+$/, '');
     return { mode, cloudUrl, frappeUrl };
 }
 

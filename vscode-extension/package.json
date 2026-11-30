@@ -2,7 +2,7 @@
   "name": "idlistack-vscode",
   "displayName": "IdliStack Cloud",
   "description": "Zero-config one-click HA cloud deployments from VS Code via Frappe + Teleport M2M onto multi-worker K3s — no local Docker, kubectl, or Helm required.",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "publisher": "idlistack",
   "license": "MIT",
   "engines": {
@@ -148,7 +148,7 @@
         },
         "idlistack.frappeUrl": {
           "type": "string",
-          "default": "http://localhost:8000",
+          "default": "http://frappe.localhost",
           "description": "Frappe Auth Portal URL (used only when idlistack.mode is set to 'local')"
         }
       }

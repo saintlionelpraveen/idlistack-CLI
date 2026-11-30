@@ -5,7 +5,7 @@ Zero-configuration high-availability cloud deployments directly from VS Code ont
 ## Features
 
 - **Cross-Platform SaaS Deployments (Windows, macOS, Linux):** Open any project folder, sign in or create an account inside VS Code, and deploy in one click.
-- **Zero-Config Stack & Dynamic Resource Sizing:** Supports **Node.js**, **Next.js / Vite / React**, **Python**, **Go**, **PHP**, **Ruby**, **Rust**, **Java**, **Static HTML**, and custom **`Dockerfile`** projects with automatic **`micro`**, **`standard`**, and **`heavy`** CPU/RAM/storage profiling.
+- **Zero-Config Stack & Dynamic Resource Sizing:** Supports **Node.js** (including `client/` / `frontend/` monorepos), **Next.js / Vite / React**, **Python**, **Go**, **PHP**, **Ruby**, **Rust**, **Java**, **Static HTML**, and custom **`Dockerfile`** projects with automatic **`micro`**, **`standard`**, and **`heavy`** CPU/RAM/storage profiling.
 - **Automatic High Availability & Multi-Worker Balancing:** Stateless deployments run **HA replicas across worker nodes** (`topologySpreadConstraints` + `podAntiAffinity`), protected by a **`PodDisruptionBudget`** (`minAvailable: 1`) and **`HorizontalPodAutoscaler`** (`2 -> 4` replicas).
 - **Managed HA Databases:** Automatically detects and provisions **PostgreSQL** (`Longhorn` replicated storage) and **Redis** when required.
 - **Zero-Trust Frappe + Teleport M2M Auth:** Accounts live in Frappe (`CLI-User Session`, `CLI-Namespace`, `CLI-Audit Log`), and all Kubernetes deployments run strictly via short-lived (`10m`) scoped Teleport Proxy kubeconfigs — end users never touch K3s or Teleport directly.
@@ -24,7 +24,7 @@ Zero-configuration high-availability cloud deployments directly from VS Code ont
 | :--- | :--- | :--- |
 | `idlistack.mode` | `"cloud"` | `"cloud"` for remote SaaS deployments; `"local"` to run local `idlistack` CLI |
 | `idlistack.cloudUrl` | `https://16.179.218.223.sslip.io` | SaaS Control Plane endpoint |
-| `idlistack.frappeUrl` | `http://localhost:8000` | Used only in `"local"` CLI mode |
+| `idlistack.frappeUrl` | `http://frappe.localhost` | Used only in `"local"` CLI mode |
 
 ## License
 
