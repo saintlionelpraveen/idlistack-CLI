@@ -1,0 +1,208 @@
+package saas
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/idlistack/cli/internal/buildplan"
+)
+
+func TestStoreAuthAndApps(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	u, err := st.RegisterUser("Dev@Example.com", "secret123")
+	if err != nil {
+		t.Fatalf("RegisterUser: %v", err)
+	}
+	if _, err := st.RegisterUser("dev@example.com", "secret123"); err == nil {
+		t.Fatal("expected duplicate registration to fail")
+	}
+	authU, err := st.AuthenticateUser("dev@example.com", "secret123")
+	if err != nil || authU.ID != u.ID {
+		t.Fatalf("AuthenticateUser failed: %v", err)
+	}
+	if _, err := st.AuthenticateUser("dev@example.com", "wrong"); err == nil {
+		t.Fatal("expected wrong password to fail")
+	}
+	tok, err := st.IssueToken(u)
+	if err != nil {
+		t.Fatalf("IssueToken: %v", err)
+	}
+	claims, err := st.VerifyToken(tok)
+	if err != nil || claims.Sub != u.ID || claims.Email != "dev@example.com" {
+		t.Fatalf("VerifyToken failed: %v, claims=%+v", err, claims)
+	}
+
+	// Reload store from disk to ensure persistence across restarts
+	st2, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("reload store: %v", err)
+	}
+	if _, err := st2.VerifyToken(tok); err != nil {
+		t.Fatalf("persisted hmac key failed verification: %v", err)
+	}
+}
+
+func TestExtractArchiveSafeBlocksTraversal(t *testing.T) {
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	_ = tw.WriteHeader(&tar.Header{Name: "../../etc/evil", Mode: 0644, Size: 3, Typeflag: tar.TypeReg})
+	_, _ = tw.Write([]byte("bad"))
+	_ = tw.Close()
+	_ = gz.Close()
+
+	if err := ExtractArchiveSafe(buf.Bytes(), t.TempDir()); err == nil {
+		t.Fatal("expected traversal path to be rejected")
+	}
+}
+
+func TestSanitizeSlugAndNamespace(t *testing.T) {
+	if got := SanitizeSlug("123_My_App!!"); got != "a-123-my-app" {
+		t.Fatalf("unexpected slug: %s", got)
+	}
+	if ns := TenantNamespace("u12345678", "my-app"); ns != "saas-u12345678-my-app" {
+		t.Fatalf("unexpected namespace: %s", ns)
+	}
+	if err := assertTenantNamespace("kube-system"); err == nil {
+		t.Fatal("expected non-saas namespace rejection")
+	}
+}
+
+func TestDetectAndPrepareDockerfile(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "index.html"), []byte("<h1>Hi</h1>"), 0644)
+	plan, df, _, err := DetectAndPrepareDockerfile(context.Background(), dir, 0)
+	if err != nil {
+		t.Fatalf("DetectAndPrepareDockerfile static: %v", err)
+	}
+	if plan.Port != 80 {
+		t.Fatalf("expected static port 80, got %d", plan.Port)
+	}
+	content, _ := os.ReadFile(df)
+	if !bytes.Contains(content, []byte("/usr/share/nginx/html")) {
+		t.Fatalf("expected nginx html copy, got:\n%s", content)
+	}
+
+	// Verify explicit Go Dockerfile plan fallback helper
+	goDf, goPort := generateDockerfileFromPlan(dir, &buildplan.Plan{Provider: "go", Port: 0})
+	if goPort != 8080 || !bytes.Contains([]byte(goDf), []byte("CGO_ENABLED=0")) {
+		t.Fatalf("unexpected go dockerfile:\n%s", goDf)
+	}
+
+	// Verify Node monorepo with client/ subpackage installs both root and client before build
+	monoDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(monoDir, "package.json"), []byte(`{"name":"root-app","scripts":{"build":"npm --prefix client run build","start":"node server.js"}}`), 0644)
+	_ = os.WriteFile(filepath.Join(monoDir, "package-lock.json"), []byte(`{}`), 0644)
+	_ = os.MkdirAll(filepath.Join(monoDir, "client"), 0755)
+	_ = os.WriteFile(filepath.Join(monoDir, "client", "package.json"), []byte(`{"name":"client-app","devDependencies":{"vite":"^6.0.0"}}`), 0644)
+	monoDf, _ := generateDockerfileFromPlan(monoDir, &buildplan.Plan{Provider: "node", Runtime: "24.22.3", Port: 3000, BuildCmd: "npm run build", StartCmd: "npm start"})
+	rootIdx := strings.Index(monoDf, "npm ci --include=dev || npm install --include=dev")
+	clientIdx := strings.Index(monoDf, `cd "client" && (npm install --include=dev)`)
+	buildIdx := strings.Index(monoDf, "RUN npm run build")
+	if rootIdx < 0 || clientIdx < 0 || buildIdx < 0 || !(rootIdx < clientIdx && clientIdx < buildIdx) {
+		t.Fatalf("expected root install -> client install -> npm run build, got:\n%s", monoDf)
+	}
+
+	// Verify Node workspace repo skips duplicate per-subdir installs
+	wsDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(wsDir, "package.json"), []byte(`{"name":"ws-root","workspaces":["client"]}`), 0644)
+	_ = os.MkdirAll(filepath.Join(wsDir, "client"), 0755)
+	_ = os.WriteFile(filepath.Join(wsDir, "client", "package.json"), []byte(`{"name":"ws-client"}`), 0644)
+	wsDf, _ := generateDockerfileFromPlan(wsDir, &buildplan.Plan{Provider: "node", Port: 3000, BuildCmd: "npm run build", StartCmd: "npm start"})
+	if strings.Contains(wsDf, `cd "client"`) {
+		t.Fatalf("workspace root should handle subpackages without redundant cd install:\n%s", wsDf)
+	}
+}
+
+func TestFrappeM2MClientAndHealthMode(t *testing.T) {
+	kubeCalls := 0
+	mockKube := "apiVersion: v1\nkind: Config\nclusters:\n- cluster:\n    server: https://10.20.20.197:3026\n"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "fellowship" {
+			t.Fatalf("expected Host=fellowship, got %q", r.Host)
+		}
+		if r.Header.Get("X-IdliStack-M2M-Key") != "m2m-secret-xyz" {
+			http.Error(w, `{"message":"Forbidden"}`, http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "idli_cli.api.auth.m2m_register"):
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"message": map[string]interface{}{
+					"token": "tok-123", "userId": "u11223344", "email": "alice@example.com", "role": "user",
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "idli_cli.api.auth.m2m_verify"):
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"message": map[string]interface{}{
+					"valid": true, "userId": "u11223344", "email": "alice@example.com", "role": "user",
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "idli_cli.api.deploy.request_m2m_kubeconfig"):
+			kubeCalls++
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"message": map[string]interface{}{
+					"kubeconfig":         base64.StdEncoding.EncodeToString([]byte(mockKube)),
+					"namespace":          "saas-u11223344-demo",
+					"userId":             "u11223344",
+					"expires_in_seconds": 600,
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	srv, err := NewServer(ServerConfig{
+		DataDir:   t.TempDir(),
+		FrappeURL: ts.URL,
+		M2MSecret: "m2m-secret-xyz",
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	h := srv.Handler()
+	regReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", strings.NewReader(`{"email":"alice@example.com","password":"password1"}`))
+	regW := httptest.NewRecorder()
+	h.ServeHTTP(regW, regReq)
+	if regW.Code != http.StatusCreated || !strings.Contains(regW.Body.String(), "u11223344") {
+		t.Fatalf("unexpected register response (%d): %s", regW.Code, regW.Body.String())
+	}
+
+	healthReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	healthW := httptest.NewRecorder()
+	h.ServeHTTP(healthW, healthReq)
+	if !strings.Contains(healthW.Body.String(), "frappe+teleport-m2m") {
+		t.Fatalf("expected frappe+teleport-m2m authMode in healthz: %s", healthW.Body.String())
+	}
+
+	// Verify RAM cache avoids extra M2M call for non-deploy reads while ensureNS=true refreshes
+	kc1, err := srv.frappe.GetTenantKubeconfig(context.Background(), "u11223344", "tok-123", "demo", "demo", true, 5)
+	if err != nil || !bytes.Contains(kc1, []byte("10.20.20.197:3026")) {
+		t.Fatalf("GetTenantKubeconfig deploy: %v", err)
+	}
+	kc2, err := srv.frappe.GetTenantKubeconfig(context.Background(), "u11223344", "tok-123", "demo", "demo", false, 5)
+	if err != nil || string(kc2) != string(kc1) {
+		t.Fatalf("GetTenantKubeconfig cached read mismatch: %v", err)
+	}
+	if kubeCalls != 1 {
+		t.Fatalf("expected 1 M2M kubeconfig call due to RAM cache, got %d", kubeCalls)
+	}
+}

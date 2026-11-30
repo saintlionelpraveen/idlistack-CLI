@@ -16,6 +16,13 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func finalizePlan(projectDir string, plan *buildplan.Plan, cfg *config.Config) (*buildplan.Plan, error) {
+	applyConfigOverrides(plan, cfg)
+	plan.Normalize()
+	ApplyDynamicResources(projectDir, plan)
+	return plan, nil
+}
+
 func applyConfigOverrides(plan *buildplan.Plan, cfg *config.Config) {
 	if cfg == nil {
 		return
@@ -77,8 +84,7 @@ func Detect(ctx context.Context, projectDir string, cfg *config.Config, verbose 
 			choice = strings.TrimSpace(choice)
 
 			if choice == "2" {
-				applyConfigOverrides(layer05Plan, cfg)
-				return layer05Plan, nil
+				return finalizePlan(projectDir, layer05Plan, cfg)
 			}
 		}
 	}
@@ -92,34 +98,24 @@ func Detect(ctx context.Context, projectDir string, cfg *config.Config, verbose 
 		if verbose {
 			ui.Detail("Detected by dynamic rules with custom Dockerfile: %s", color.CyanString(layer05Plan.DetectedFramework))
 		}
-		applyConfigOverrides(layer05Plan, cfg)
-		layer05Plan.Normalize()
-		return layer05Plan, nil
+		return finalizePlan(projectDir, layer05Plan, cfg)
 	}
 
 	// Layer 0: Dockerfile wins by default when present
 	if layer0Plan != nil && err0 == nil {
-		applyConfigOverrides(layer0Plan, cfg)
-		layer0Plan.Normalize()
-		return layer0Plan, nil
+		return finalizePlan(projectDir, layer0Plan, cfg)
 	}
 
 	// Configured Provider wins over everything else
 	if cfg != nil && cfg.Build.Provider != "" {
 		if layerRailpackPlan != nil && errRp == nil && layerRailpackPlan.DetectionSource == "railpack" && layerRailpackPlan.Provider == cfg.Build.Provider {
-			applyConfigOverrides(layerRailpackPlan, cfg)
-			layerRailpackPlan.Normalize()
-			return layerRailpackPlan, nil
+			return finalizePlan(projectDir, layerRailpackPlan, cfg)
 		}
 		if layer05Plan != nil && err05 == nil && layer05Plan.Provider == cfg.Build.Provider {
-			applyConfigOverrides(layer05Plan, cfg)
-			layer05Plan.Normalize()
-			return layer05Plan, nil
+			return finalizePlan(projectDir, layer05Plan, cfg)
 		}
 		if layerRailpackPlan != nil && errRp == nil && layerRailpackPlan.Provider == cfg.Build.Provider {
-			applyConfigOverrides(layerRailpackPlan, cfg)
-			layerRailpackPlan.Normalize()
-			return layerRailpackPlan, nil
+			return finalizePlan(projectDir, layerRailpackPlan, cfg)
 		}
 		// Fallback: build directly using the configured provider
 		configPlan := buildplan.NewDefaultPlan()
@@ -127,9 +123,7 @@ func Detect(ctx context.Context, projectDir string, cfg *config.Config, verbose 
 		configPlan.Stack = cfg.Build.Provider
 		configPlan.DetectionSource = "config"
 		configPlan.DetectionConfidence = "high"
-		applyConfigOverrides(configPlan, cfg)
-		configPlan.Normalize()
-		return configPlan, nil
+		return finalizePlan(projectDir, configPlan, cfg)
 	}
 
 	// Layer 0.5: Dynamic Rules Detection
@@ -137,9 +131,7 @@ func Detect(ctx context.Context, projectDir string, cfg *config.Config, verbose 
 		if verbose {
 			ui.Detail("Detected by dynamic rules: %s", color.CyanString(layer05Plan.DetectedFramework))
 		}
-		applyConfigOverrides(layer05Plan, cfg)
-		layer05Plan.Normalize()
-		return layer05Plan, nil
+		return finalizePlan(projectDir, layer05Plan, cfg)
 	}
 
 	// Layer 1: Railpack Detection (Primary) & Layer 2: Deep heuristic recursive fallback (Safety net)
@@ -151,9 +143,7 @@ func Detect(ctx context.Context, projectDir string, cfg *config.Config, verbose 
 				ui.Detail("Detected by Railpack: %s (%s)", color.CyanString(layerRailpackPlan.Stack), color.HiBlackString(layerRailpackPlan.Runtime))
 			}
 		}
-		applyConfigOverrides(layerRailpackPlan, cfg)
-		layerRailpackPlan.Normalize()
-		return layerRailpackPlan, nil
+		return finalizePlan(projectDir, layerRailpackPlan, cfg)
 	}
 
 	return nil, fmt.Errorf("could not detect application type. Create a Dockerfile or ensure your project has a recognizable structure")

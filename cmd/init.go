@@ -73,7 +73,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 		},
 		Deploy: config.DeployConfig{
 			Namespace:       targetNS,
-			Replicas:        1,
+			Replicas:        0, // 0 = dynamically sized across cluster workers
 			HealthCheckPath: "/health",
 		},
 	}
@@ -150,7 +150,7 @@ func EnsureProjectInitialized(ctx context.Context, cwd string) (*config.Config, 
 		},
 		Deploy: config.DeployConfig{
 			Namespace:       targetNS,
-			Replicas:        1,
+			Replicas:        0, // 0 = dynamically sized across cluster workers
 			HealthCheckPath: "/health",
 		},
 	}

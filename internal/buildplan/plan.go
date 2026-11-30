@@ -86,13 +86,19 @@ type HealthCheck struct {
 	Timeout  int    `json:"timeout"`
 }
 
-// Resources defines the container resource limits
+// Resources defines dynamic container compute, storage, and replica sizing.
 type Resources struct {
-	Memory string `json:"memory"`
-	CPU    string `json:"cpu"`
+	Memory        string `json:"memory"`
+	CPU           string `json:"cpu"`
+	MemoryRequest string `json:"memoryRequest,omitempty"`
+	CPURequest    string `json:"cpuRequest,omitempty"`
+	Storage       string `json:"storage,omitempty"`
+	Tier          string `json:"tier,omitempty"`
+	Replicas      int    `json:"replicas,omitempty"`
+	MaxReplicas   int    `json:"maxReplicas,omitempty"`
 }
 
-// NewDefaultPlan creates a plan with sensible defaults
+// NewDefaultPlan creates a plan with baseline defaults before dynamic sizing runs.
 func NewDefaultPlan() *Plan {
 	return &Plan{
 		PlanVersion:         "1",
@@ -104,8 +110,14 @@ func NewDefaultPlan() *Plan {
 			Timeout:  5,
 		},
 		Resources: Resources{
-			Memory: "512Mi",
-			CPU:    "250m",
+			Memory:        "384Mi",
+			CPU:           "500m",
+			MemoryRequest: "96Mi",
+			CPURequest:    "50m",
+			Storage:       "1Gi",
+			Tier:          "standard",
+			Replicas:      2,
+			MaxReplicas:   4,
 		},
 	}
 }

@@ -328,10 +328,8 @@ func (d *Deployer) ensureNamespace(ctx context.Context) error {
 // ─── Manifests ──────────────────────────────────────────────────────────
 
 func (d *Deployer) applyManifests(ctx context.Context, hasSecrets bool, secretName string) error {
-	replicas := d.config.Deploy.Replicas
-	if replicas == 0 {
-		replicas = 1
-	}
+	topo := DetectClusterTopology(ctx)
+	storageSize, storageClassClause := ResolveStorageSpec(d.plan, topo.HasLonghorn)
 
 	port := d.plan.Port
 	if d.config.Deploy.Port != 0 {
@@ -542,6 +540,7 @@ spec:
 	pvcManifests := ""
 	initContainersSection := ""
 
+	hasAppRWO := false
 	if len(volDefs) > 0 {
 		var vMounts strings.Builder
 		vMounts.WriteString("\n        volumeMounts:")
@@ -560,6 +559,7 @@ spec:
           path: %s
           type: DirectoryOrCreate`, vd.Name, vd.HostPath))
 			} else {
+				hasAppRWO = true
 				claimName := fmt.Sprintf("%s-%s", d.appName, vd.Name)
 				vList.WriteString(fmt.Sprintf(`
       - name: %s
@@ -573,11 +573,11 @@ metadata:
   namespace: %s
 spec:
   accessModes:
-    - ReadWriteOnce
+    - ReadWriteOnce%s
   resources:
     requests:
-      storage: 5Gi
-`, claimName, d.namespace)
+      storage: %s
+`, claimName, d.namespace, storageClassClause, storageSize)
 			}
 		}
 		volumesSection = vList.String()
@@ -605,6 +605,10 @@ spec:
 	// startupProbe gives the app up to 150s (30 * 5s) to boot before
 	// liveness/readiness probes kick in. Helm timeout (300s) is set
 	// to exceed this window to avoid deadline race conditions.
+	replicas, maxReplicas := ResolveReplicaPlan(topo.WorkerCount, d.config.Deploy.Replicas, d.plan, hasAppRWO)
+	cpuReq, memReq, cpuLim, memLim := ResolvePlanQuantities(d.plan)
+	spreadYAML := WorkerSpreadYAML(d.appName, replicas)
+
 	deploymentManifest := fmt.Sprintf(`apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -623,7 +627,7 @@ spec:
     metadata:
       labels:
         app: %[1]s
-    spec:
+    spec:%[15]s
       securityContext:
         runAsNonRoot: false
         fsGroup: 1000
@@ -663,20 +667,21 @@ spec:
           failureThreshold: 3
           timeoutSeconds: 2%[10]s%[11]s%[12]s%[13]s
 `,
-		d.appName,                   // 1
-		d.namespace,                 // 2
-		replicas,                    // 3
-		d.imageTag,                  // 4
-		port,                        // 5
-		d.plan.Resources.Memory,     // 6
-		d.plan.Resources.CPU,        // 7
-		d.plan.Resources.Memory,     // 8
-		d.plan.Resources.CPU,        // 9
-		envFromSection,              // 10
-		envSection,                  // 11
-		volumeMountsSection,         // 12
-		volumesSection,              // 13
-		initContainersSection,       // 14
+		d.appName,             // 1
+		d.namespace,           // 2
+		replicas,              // 3
+		d.imageTag,            // 4
+		port,                  // 5
+		memReq,                // 6
+		cpuReq,                // 7
+		memLim,                // 8
+		cpuLim,                // 9
+		envFromSection,        // 10
+		envSection,            // 11
+		volumeMountsSection,   // 12
+		volumesSection,        // 13
+		initContainersSection, // 14
+		spreadYAML,            // 15
 	)
 
 	if err := d.writeManifest("deployment", deploymentManifest); err != nil {
@@ -687,6 +692,13 @@ spec:
 	if pvcManifests != "" {
 		if err := d.writeManifest("persistent-volumes", pvcManifests); err != nil {
 			return fmt.Errorf("persistent volume template failed: %w", err)
+		}
+	}
+
+	// Write HA PodDisruptionBudget + HorizontalPodAutoscaler when multi-replica
+	if haManifest := BuildPDBAndHPAYAML(d.appName, d.namespace, replicas, maxReplicas); haManifest != "" {
+		if err := d.writeManifest("ha-autoscaling", haManifest); err != nil {
+			return fmt.Errorf("HA autoscaling template failed: %w", err)
 		}
 	}
 
@@ -1242,9 +1254,11 @@ func (d *Deployer) ensureDependencies(ctx context.Context) error {
 
 	dbUser, dbPass, dbName := d.extractDbCredentials()
 	needsPostgres, needsMysql, needsRedis, mysqlImage, mysqlCommand := d.detectDependencies()
+	topo := DetectClusterTopology(ctx)
+	dbStorage, dbStorageClass := ResolveStorageSpec(d.plan, topo.HasLonghorn)
 
 	if needsPostgres {
-		ui.Detail("Provisioning dependency: %s (db: %s, user: %s)", color.CyanString("Postgres (db)"), dbName, dbUser)
+		ui.Detail("Provisioning dependency: %s (db: %s, user: %s, storage: %s)", color.CyanString("Postgres (db)"), dbName, dbUser, dbStorage)
 		postgresManifest := fmt.Sprintf(`apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -1252,6 +1266,8 @@ metadata:
   namespace: %[1]s
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: db
@@ -1295,10 +1311,10 @@ metadata:
   namespace: %[1]s
 spec:
   accessModes:
-    - ReadWriteOnce
+    - ReadWriteOnce%[6]s
   resources:
     requests:
-      storage: 5Gi
+      storage: %[5]s
 ---
 apiVersion: v1
 kind: Service
@@ -1323,7 +1339,7 @@ spec:
   ports:
   - port: 5432
     targetPort: 5432
-`, d.namespace, dbUser, dbPass, dbName)
+`, d.namespace, dbUser, dbPass, dbName, dbStorage, dbStorageClass)
 		_ = d.writeManifest("dependency-postgres", postgresManifest)
 	}
 
@@ -1389,6 +1405,8 @@ metadata:
   namespace: %[1]s
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: db
@@ -1447,10 +1465,10 @@ metadata:
   namespace: %[1]s
 spec:
   accessModes:
-    - ReadWriteOnce
+    - ReadWriteOnce%[11]s
   resources:
     requests:
-      storage: 5Gi
+      storage: %[10]s
 ---
 apiVersion: v1
 kind: Service
@@ -1476,7 +1494,7 @@ spec:
   - port: 3306
     targetPort: 3306
 %[9]s
-`, d.namespace, dbUser, dbPass, dbName, mysqlImage, commandInjection, sqlInitMount, sqlInitVolume, sqlConfigMap)
+`, d.namespace, dbUser, dbPass, dbName, mysqlImage, commandInjection, sqlInitMount, sqlInitVolume, sqlConfigMap, dbStorage, dbStorageClass)
 		_ = d.writeManifest("dependency-mysql", mysqlManifest)
 	}
 

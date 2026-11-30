@@ -49,7 +49,7 @@ func enforceFrappeAuthMiddleware(cmd *cobra.Command, args []string) error {
 	name := cmd.Name()
 	// Exempt login, logout, whoami, auth, version, admin, init, and help
 	switch name {
-	case "idlistack", "login", "logout", "whoami", "auth", "admin", "version", "help", "init":
+	case "idlistack", "login", "logout", "whoami", "auth", "admin", "saas-serve", "tp-signer", "version", "help", "init":
 		return nil
 	}
 	if cmd.Parent() != nil && cmd.Parent().Name() == "auth" {
@@ -111,6 +111,8 @@ func init() {
 	rootCmd.AddCommand(logsCmd)
 	rootCmd.AddCommand(statusCmd)
 	rootCmd.AddCommand(envCmd)
+	rootCmd.AddCommand(saasServeCmd)
+	rootCmd.AddCommand(tpSignerCmd)
 	rootCmd.AddCommand(versionCmd)
 }
 

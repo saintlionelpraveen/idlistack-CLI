@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -88,18 +89,23 @@ func runUp(cmd *cobra.Command, args []string) error {
 	// Dynamically align cfg.Deploy.Namespace with active kubecontext
 	cfg.Deploy.Namespace = k8s.ResolveNamespace(ctx, cfg.Deploy.Namespace, cfg.Project.Name)
 
-	// Check source size (50MB limit)
+	// Enforce real configurable source limit (default 50MB; override via IDLISTACK_MAX_SOURCE_MB)
 	sourceSize, err := calculateDirSize(cwd)
 	if err != nil {
 		return fmt.Errorf("failed to calculate source size: %w", err)
 	}
-	// Dynamic limit: Current size + 50MB buffer
-	maxSize := sourceSize + int64(50*1024*1024) 
-	if sourceSize > maxSize {
-		ui.Error(fmt.Sprintf("Source directory exceeds dynamic limit (%s). Check .idlistackignore.", formatBytes(sourceSize)))
-		return fmt.Errorf("source too large: %s", formatBytes(sourceSize))
+	maxMB := 50
+	if envMB := strings.TrimSpace(os.Getenv("IDLISTACK_MAX_SOURCE_MB")); envMB != "" {
+		if parsed, parseErr := strconv.Atoi(envMB); parseErr == nil && parsed > 0 {
+			maxMB = parsed
+		}
 	}
-	ui.Detail("Source size: %s (limit set to %s)", color.GreenString(formatBytes(sourceSize)), formatBytes(maxSize))
+	maxSize := int64(maxMB) * 1024 * 1024
+	if sourceSize > maxSize {
+		ui.Error(fmt.Sprintf("Source directory exceeds %s limit (%s). Check .idlistackignore.", formatBytes(maxSize), formatBytes(sourceSize)))
+		return fmt.Errorf("source too large: %s (limit %s)", formatBytes(sourceSize), formatBytes(maxSize))
+	}
+	ui.Detail("Source size: %s (limit %s)", color.GreenString(formatBytes(sourceSize)), formatBytes(maxSize))
 
 	// ─── Step 2: Detection ──────────────────────────────────────────
 	ui.Step(2, 6, "Detecting application")
