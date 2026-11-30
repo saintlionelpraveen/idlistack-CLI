@@ -2,7 +2,7 @@
   "name": "idlistack-vscode",
   "displayName": "IdliStack Cloud",
   "description": "Zero-config one-click HA cloud deployments from VS Code via Frappe + Teleport M2M onto multi-worker K3s — no local Docker, kubectl, or Helm required.",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "publisher": "idlistack",
   "license": "MIT",
   "engines": {
