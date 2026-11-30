@@ -1,6 +1,7 @@
 .vscode/**
 .vscode-test/**
 **/*.vsix
+bin/**
 .gitignore
 .git/**
 node_modules/**

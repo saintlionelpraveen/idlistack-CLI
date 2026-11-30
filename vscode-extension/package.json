@@ -1,14 +1,24 @@
 {
   "name": "idlistack-vscode",
-  "displayName": "IdliStack",
-  "description": "Zero-config deployment CLI extension directly in VS Code (Frappe Auth + Teleport K3s RBAC, Railpack detection, OCI build & Helm deployment)",
-  "version": "1.14.1",
+  "displayName": "IdliStack Cloud",
+  "description": "Zero-config one-click HA cloud deployments from VS Code via Frappe + Teleport M2M onto multi-worker K3s — no local Docker, kubectl, or Helm required.",
+  "version": "2.1.0",
   "publisher": "idlistack",
+  "license": "MIT",
   "engines": {
     "vscode": "^1.80.0"
   },
   "categories": [
     "Other"
+  ],
+  "keywords": [
+    "deploy",
+    "kubernetes",
+    "k3s",
+    "paas",
+    "cloud",
+    "railpack",
+    "devops"
   ],
   "repository": {
     "type": "git",
@@ -22,68 +32,69 @@
     "commands": [
       {
         "command": "idlistack.login",
-        "title": "IdliStack: Login via Frappe Portal",
-        "icon": "$(shield)"
-      },
-      {
-        "command": "idlistack.admin",
-        "title": "IdliStack: Open Admin Dashboard",
-        "icon": "$(dashboard)"
-      },
-      {
-        "command": "idlistack.whoami",
-        "title": "IdliStack: Check Auth & Teleport Scope (Whoami)",
+        "title": "IdliStack: Sign In / Create Cloud Account",
         "icon": "$(account)"
       },
       {
-        "command": "idlistack.logout",
-        "title": "IdliStack: Logout Session",
-        "icon": "$(sign-out)"
-      },
-      {
-        "command": "idlistack.terminal",
-        "title": "IdliStack: Open Terminal",
-        "icon": "$(terminal)"
-      },
-      {
-        "command": "idlistack.init",
-        "title": "IdliStack: Initialize Project",
-        "icon": "$(file-code)"
-      },
-      {
-        "command": "idlistack.inspect",
-        "title": "IdliStack: Inspect Stack & Plan",
-        "icon": "$(search)"
-      },
-      {
         "command": "idlistack.up",
-        "title": "IdliStack: Deploy to K3s (Up)",
+        "title": "IdliStack: Deploy App (Up)",
         "icon": "$(cloud-upload)"
       },
       {
+        "command": "idlistack.inspect",
+        "title": "IdliStack: Inspect Stack & Build Plan",
+        "icon": "$(search)"
+      },
+      {
         "command": "idlistack.status",
-        "title": "IdliStack: Check Cluster Status",
+        "title": "IdliStack: Check Deployment Status",
         "icon": "$(server-environment)"
       },
       {
         "command": "idlistack.logs",
-        "title": "IdliStack: View Logs",
-        "icon": "$(terminal)"
+        "title": "IdliStack: View Live Logs",
+        "icon": "$(output)"
+      },
+      {
+        "command": "idlistack.env",
+        "title": "IdliStack: Manage Environment Variables",
+        "icon": "$(symbol-variable)"
       },
       {
         "command": "idlistack.down",
-        "title": "IdliStack: Destroy (Down)",
+        "title": "IdliStack: Destroy Deployment (Down)",
         "icon": "$(trash)"
+      },
+      {
+        "command": "idlistack.admin",
+        "title": "IdliStack: Open Cloud Dashboard",
+        "icon": "$(dashboard)"
+      },
+      {
+        "command": "idlistack.whoami",
+        "title": "IdliStack: Check Account & Quota (Whoami)",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "idlistack.logout",
+        "title": "IdliStack: Sign Out",
+        "icon": "$(sign-out)"
+      },
+      {
+        "command": "idlistack.init",
+        "title": "IdliStack: Initialize Local Project (CLI Mode)",
+        "icon": "$(file-code)"
+      },
+      {
+        "command": "idlistack.terminal",
+        "title": "IdliStack: Open Terminal (CLI Mode)",
+        "icon": "$(terminal)"
       }
     ],
     "menus": {
       "editor/context": [
         {
-          "command": "idlistack.login",
-          "group": "idlistack@0"
-        },
-        {
-          "command": "idlistack.admin",
+          "command": "idlistack.up",
           "group": "idlistack@1"
         },
         {
@@ -91,17 +102,17 @@
           "group": "idlistack@2"
         },
         {
-          "command": "idlistack.up",
+          "command": "idlistack.status",
           "group": "idlistack@3"
+        },
+        {
+          "command": "idlistack.logs",
+          "group": "idlistack@4"
         }
       ],
       "explorer/context": [
         {
-          "command": "idlistack.login",
-          "group": "idlistack@0"
-        },
-        {
-          "command": "idlistack.admin",
+          "command": "idlistack.up",
           "group": "idlistack@1"
         },
         {
@@ -109,18 +120,36 @@
           "group": "idlistack@2"
         },
         {
-          "command": "idlistack.up",
+          "command": "idlistack.status",
           "group": "idlistack@3"
+        },
+        {
+          "command": "idlistack.down",
+          "group": "idlistack@4"
         }
       ]
     },
     "configuration": {
       "title": "IdliStack",
       "properties": {
+        "idlistack.mode": {
+          "type": "string",
+          "enum": [
+            "cloud",
+            "local"
+          ],
+          "default": "cloud",
+          "description": "Deployment mode: 'cloud' deploys remotely via IdliStack Cloud SaaS; 'local' invokes the local idlistack CLI."
+        },
+        "idlistack.cloudUrl": {
+          "type": "string",
+          "default": "https://16.179.218.223.sslip.io",
+          "description": "IdliStack Cloud SaaS Control Plane URL"
+        },
         "idlistack.frappeUrl": {
           "type": "string",
           "default": "http://localhost:8000",
-          "description": "Default IdliStack Frappe Backend URL"
+          "description": "Frappe Auth Portal URL (used only when idlistack.mode is set to 'local')"
         }
       }
     }
