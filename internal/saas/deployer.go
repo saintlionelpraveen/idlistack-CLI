@@ -304,7 +304,7 @@ spec:
 
 		mergedEnv := make(map[string]string)
 		for k, v := range p.Plan.Env {
-			if !strings.Contains(v, "{{") && !strings.HasPrefix(k, "MISE_") && !strings.HasPrefix(k, "RAILPACK_") {
+			if !isSyntheticEnvKey(k, v) {
 				mergedEnv[k] = v
 			}
 		}

@@ -132,6 +132,45 @@ func TestDetectAndPrepareDockerfile(t *testing.T) {
 	if strings.Contains(wsDf, `cd "client"`) {
 		t.Fatalf("workspace root should handle subpackages without redundant cd install:\n%s", wsDf)
 	}
+
+	// Verify Railpack PHP plan strips /start-container.sh and FrankenPHP env vars cleanly
+	phpDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(phpDir, "index.php"), []byte("<?php echo 'ok';"), 0644)
+	phpDf, phpPort := generateDockerfileFromPlan(phpDir, &buildplan.Plan{
+		Provider: "php",
+		Runtime:  "8.4.28",
+		StartCmd: "/start-container.sh",
+		Env: map[string]string{
+			"OCTANE_SERVER": "frankenphp",
+			"SERVER_NAME":   ":80",
+			"APP_ENV":       "production",
+		},
+	})
+	if phpPort != 80 {
+		t.Fatalf("expected PHP port 80, got %d", phpPort)
+	}
+	if strings.Contains(phpDf, "start-container.sh") || strings.Contains(phpDf, "OCTANE_SERVER") {
+		t.Fatalf("synthetic railpack script/env leaked into PHP Dockerfile:\n%s", phpDf)
+	}
+	if !strings.Contains(phpDf, "FROM php:8.4-apache") || !strings.Contains(phpDf, "a2enmod rewrite") || !strings.Contains(phpDf, "pdo_mysql") {
+		t.Fatalf("expected hardened php:8.4-apache extensions/rewrite in Dockerfile:\n%s", phpDf)
+	}
+
+	// Verify Laravel / public docroot + composer detection
+	larDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(larDir, "composer.json"), []byte(`{}`), 0644)
+	_ = os.MkdirAll(filepath.Join(larDir, "public"), 0755)
+	_ = os.WriteFile(filepath.Join(larDir, "public", "index.php"), []byte("<?php"), 0644)
+	larDf, _ := generateDockerfileFromPlan(larDir, &buildplan.Plan{Provider: "php", Runtime: "8.4.28", StartCmd: "/start-container.sh"})
+	if !strings.Contains(larDf, "composer install") || !strings.Contains(larDf, "/var/www/html/public") {
+		t.Fatalf("expected composer install and public docroot:\n%s", larDf)
+	}
+
+	// Verify /start-container.sh synthetic command is also stripped for non-PHP stacks
+	nodeSynthDf, _ := generateDockerfileFromPlan(dir, &buildplan.Plan{Provider: "node", StartCmd: "/start-container.sh"})
+	if strings.Contains(nodeSynthDf, "start-container.sh") {
+		t.Fatalf("synthetic start-container.sh leaked into Node Dockerfile:\n%s", nodeSynthDf)
+	}
 }
 
 func TestFrappeM2MClientAndHealthMode(t *testing.T) {

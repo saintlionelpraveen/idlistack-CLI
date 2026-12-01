@@ -408,6 +408,107 @@ func appendNodeInstallSteps(df *strings.Builder, projectDir string) {
 	}
 }
 
+func isSyntheticEnvKey(k, v string) bool {
+	if strings.Contains(v, "{{") {
+		return true
+	}
+	ku := strings.ToUpper(strings.TrimSpace(k))
+	for _, prefix := range []string{"MISE_", "RAILPACK_", "CADDY_", "FRANKENPHP_"} {
+		if strings.HasPrefix(ku, prefix) {
+			return true
+		}
+	}
+	switch ku {
+	case "OCTANE_SERVER", "SERVER_NAME", "PHP_INI_DIR", "COMPOSER_CACHE_DIR":
+		return true
+	}
+	return false
+}
+
+func isSyntheticStartCmd(provider, startCmd string) bool {
+	s := strings.TrimSpace(startCmd)
+	if s == "" {
+		return true
+	}
+	if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
+		return true
+	}
+	sl := strings.ToLower(s)
+	if strings.Contains(sl, "/start-container.sh") ||
+		strings.Contains(sl, "start-container.sh") ||
+		strings.Contains(sl, "/caddyfile") ||
+		strings.Contains(sl, "caddy run") {
+		return true
+	}
+	if provider == "php" && strings.Contains(sl, "frankenphp") {
+		return true
+	}
+	return false
+}
+
+func appendPhpDockerfile(projectDir string, plan *buildplan.Plan, port int) (string, int) {
+	if port <= 0 {
+		port = 80
+	}
+	base := resolveBaseImage(plan)
+	hasComposer := hasAnyFile(projectDir, "composer.json") || strings.Contains(strings.ToLower(plan.InstallCmd), "composer")
+	isLaravelDocRoot := !hasAnyFile(projectDir, "index.php") && hasAnyFile(projectDir, "public/index.php")
+
+	var df strings.Builder
+	df.WriteString(fmt.Sprintf("FROM %s AS phpbase\n", base))
+	df.WriteString("RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \\\n")
+	df.WriteString("    libpng-dev libjpeg62-turbo-dev libfreetype6-dev libzip-dev libpq-dev libicu-dev unzip git && \\\n")
+	df.WriteString("  docker-php-ext-configure gd --with-freetype --with-jpeg && \\\n")
+	df.WriteString("  docker-php-ext-install -j\"$(nproc)\" mysqli pdo pdo_mysql pdo_pgsql gd zip intl bcmath opcache && \\\n")
+	df.WriteString("  a2enmod rewrite expires deflate headers && \\\n")
+	df.WriteString("  printf 'ServerName localhost\\n<Directory /var/www/html>\\n  AllowOverride All\\n</Directory>\\nSetEnvIf X-Forwarded-Proto \"https\" HTTPS=on\\n' > /etc/apache2/conf-available/idlistack.conf && \\\n")
+	df.WriteString("  a2enconf idlistack && \\\n")
+	if isLaravelDocRoot {
+		df.WriteString("  sed -ri -e 's!/var/www/html!/var/www/html/public!g' /etc/apache2/sites-available/*.conf /etc/apache2/apache2.conf && \\\n")
+	}
+	df.WriteString("  rm -rf /var/lib/apt/lists/*\n\n")
+
+	df.WriteString("FROM phpbase AS builder\nWORKDIR /var/www/html\n")
+	if hasComposer {
+		df.WriteString("COPY --from=composer:2 /usr/bin/composer /usr/bin/composer\n")
+	}
+	df.WriteString("COPY . .\n")
+	if hasComposer {
+		df.WriteString("RUN if [ -f composer.json ]; then composer install --no-dev --optimize-autoloader --no-interaction; fi\n")
+	}
+	if plan.BuildCmd != "" && !strings.Contains(strings.ToLower(plan.BuildCmd), "railpack") && !strings.Contains(strings.ToLower(plan.BuildCmd), "caddyfile") {
+		df.WriteString(fmt.Sprintf("RUN %s\n", plan.BuildCmd))
+	}
+
+	df.WriteString("\nFROM phpbase\nWORKDIR /var/www/html\n")
+	df.WriteString("COPY --from=builder /var/www/html /var/www/html\n")
+	df.WriteString("RUN rm -f /var/www/html/.Dockerfile.idlistack && chown -R www-data:www-data /var/www/html\n")
+
+	envKeys := make([]string, 0, len(plan.Env))
+	for k, v := range plan.Env {
+		if !isSyntheticEnvKey(k, v) {
+			envKeys = append(envKeys, k)
+		}
+	}
+	sort.Strings(envKeys)
+	for _, k := range envKeys {
+		df.WriteString(fmt.Sprintf("ENV %s=%q\n", k, plan.Env[k]))
+	}
+	df.WriteString(fmt.Sprintf("EXPOSE %d\n", port))
+
+	if !isSyntheticStartCmd("php", plan.StartCmd) {
+		startCmd := strings.TrimSpace(plan.StartCmd)
+		if strings.ContainsAny(startCmd, "&|;><$") || strings.Contains(startCmd, "cd ") {
+			b, _ := json.Marshal([]string{"sh", "-c", startCmd})
+			df.WriteString(fmt.Sprintf("CMD %s\n", string(b)))
+		} else {
+			b, _ := json.Marshal(strings.Fields(startCmd))
+			df.WriteString(fmt.Sprintf("CMD %s\n", string(b)))
+		}
+	}
+	return df.String(), port
+}
+
 func generateDockerfileFromPlan(projectDir string, plan *buildplan.Plan) (string, int) {
 	port := plan.Port
 	if isStaticCaddyPlan(projectDir, plan) {
@@ -438,6 +539,10 @@ func generateDockerfileFromPlan(projectDir string, plan *buildplan.Plan) (string
 		return df, 80
 	}
 
+	if plan.Provider == "php" {
+		return appendPhpDockerfile(projectDir, plan, port)
+	}
+
 	if plan.Provider == "go" {
 		if port == 0 {
 			port = 8080
@@ -457,8 +562,6 @@ func generateDockerfileFromPlan(projectDir string, plan *buildplan.Plan) (string
 		switch plan.Provider {
 		case "python":
 			port = 8000
-		case "php":
-			port = 80
 		default:
 			port = 3000
 		}
@@ -466,9 +569,6 @@ func generateDockerfileFromPlan(projectDir string, plan *buildplan.Plan) (string
 
 	base := resolveBaseImage(plan)
 	workdir := "/app"
-	if plan.Provider == "php" {
-		workdir = "/var/www/html"
-	}
 
 	var df strings.Builder
 	df.WriteString(fmt.Sprintf("FROM %s AS builder\nWORKDIR %s\nCOPY . .\n", base, workdir))
@@ -498,18 +598,20 @@ func generateDockerfileFromPlan(projectDir string, plan *buildplan.Plan) (string
 		df.WriteString("COPY --from=builder /usr/local /usr/local\n")
 	}
 	df.WriteString(fmt.Sprintf("COPY --from=builder %s %s\n", workdir, workdir))
+	envKeys := make([]string, 0, len(plan.Env))
 	for k, v := range plan.Env {
-		if strings.Contains(v, "{{") || strings.HasPrefix(k, "MISE_") || strings.HasPrefix(k, "RAILPACK_") {
-			continue
+		if !isSyntheticEnvKey(k, v) {
+			envKeys = append(envKeys, k)
 		}
-		df.WriteString(fmt.Sprintf("ENV %s=%q\n", k, v))
+	}
+	sort.Strings(envKeys)
+	for _, k := range envKeys {
+		df.WriteString(fmt.Sprintf("ENV %s=%q\n", k, plan.Env[k]))
 	}
 	df.WriteString(fmt.Sprintf("EXPOSE %d\n", port))
 
 	startCmd := strings.TrimSpace(plan.StartCmd)
-	if plan.Provider == "php" && (startCmd == "" || strings.HasPrefix(startCmd, "(")) {
-		// apache2-foreground default
-	} else if startCmd != "" && !(strings.HasPrefix(startCmd, "(") && strings.HasSuffix(startCmd, ")")) {
+	if !isSyntheticStartCmd(plan.Provider, startCmd) {
 		if strings.ContainsAny(startCmd, "&|;><$") || strings.Contains(startCmd, "cd ") {
 			b, _ := json.Marshal([]string{"sh", "-c", startCmd})
 			df.WriteString(fmt.Sprintf("CMD %s\n", string(b)))
