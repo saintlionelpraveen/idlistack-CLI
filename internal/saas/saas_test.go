@@ -171,6 +171,54 @@ func TestDetectAndPrepareDockerfile(t *testing.T) {
 	if strings.Contains(nodeSynthDf, "start-container.sh") {
 		t.Fatalf("synthetic start-container.sh leaked into Node Dockerfile:\n%s", nodeSynthDf)
 	}
+
+	// Verify pre-built docker-compose image (e.g. Vikunja) uses compose_vols + upstream image without overwriting ENTRYPOINT
+	composeDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(composeDir, "db"), 0755)
+	_ = os.WriteFile(filepath.Join(composeDir, "db", "vikunja.db"), []byte("sqlite"), 0644)
+	_ = os.WriteFile(filepath.Join(composeDir, "docker-compose.yml"), []byte(`services:
+  vikunja:
+    image: vikunja/vikunja:2.3.0
+    environment:
+      VIKUNJA_SERVICE_PUBLICURL: http://localhost:3456/
+      VIKUNJA_DATABASE_PATH: /db/vikunja.db
+    ports:
+      - "3456:3456"
+    volumes:
+      - ./files:/app/vikunja/files
+      - ./db:/db
+`), 0644)
+	compPlan, compDfPath, generatedComp, compErr := DetectAndPrepareDockerfile(context.Background(), composeDir, 0)
+	if compErr != nil {
+		t.Fatalf("DetectAndPrepareDockerfile compose: %v", compErr)
+	}
+	if !generatedComp || compPlan.Port != 3456 || compPlan.Provider != "compose" {
+		t.Fatalf("unexpected compose plan: %+v", compPlan)
+	}
+	compDfBytes, _ := os.ReadFile(compDfPath)
+	compDf := string(compDfBytes)
+	if strings.Contains(compDf, "node:22") || strings.Contains(compDf, "CMD ") {
+		t.Fatalf("compose Dockerfile fell back to node or overwrote image entrypoint:\n%s", compDf)
+	}
+	if !strings.Contains(compDf, "FROM vikunja/vikunja:2.3.0") ||
+		!strings.Contains(compDf, `COPY --from=compose_vols --chmod=0777 ["/compose_vols/0","/app/vikunja/files"]`) ||
+		!strings.Contains(compDf, `COPY --from=compose_vols --chmod=0777 ["/compose_vols/1","/db"]`) ||
+		!strings.Contains(compDf, `ENV VIKUNJA_DATABASE_PATH="/db/vikunja.db"`) ||
+		!strings.Contains(compDf, "EXPOSE 3456") {
+		t.Fatalf("unexpected compose Dockerfile output:\n%s", compDf)
+	}
+
+	// Verify subfolder Dockerfile (e.g. docker/Dockerfile) is honored rather than falling back
+	subDfDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(subDfDir, "docker"), 0755)
+	_ = os.WriteFile(filepath.Join(subDfDir, "docker", "Dockerfile"), []byte("FROM busybox\nEXPOSE 9090\n"), 0644)
+	subPlan, subDfPath, subGen, subErr := DetectAndPrepareDockerfile(context.Background(), subDfDir, 0)
+	if subErr != nil {
+		t.Fatalf("DetectAndPrepareDockerfile subfolder Dockerfile: %v", subErr)
+	}
+	if subGen || !strings.HasSuffix(subDfPath, filepath.Join("docker", "Dockerfile")) || subPlan.Port != 9090 {
+		t.Fatalf("expected subfolder docker/Dockerfile (port 9090, gen=false), got path=%s port=%d gen=%v", subDfPath, subPlan.Port, subGen)
+	}
 }
 
 func TestFrappeM2MClientAndHealthMode(t *testing.T) {

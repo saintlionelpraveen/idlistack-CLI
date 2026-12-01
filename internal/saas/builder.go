@@ -223,6 +223,25 @@ func DetectAndPrepareDockerfile(ctx context.Context, projectDir string, portOver
 		return nil, "", false, fmt.Errorf("could not detect a supported stack or Dockerfile")
 	}
 	plan.Normalize()
+	if plan.DockerfilePath != "" {
+		cand := filepath.Clean(filepath.FromSlash(strings.TrimSpace(plan.DockerfilePath)))
+		if cand != "." && cand != ".." && !filepath.IsAbs(cand) && !strings.HasPrefix(cand, ".."+string(filepath.Separator)) {
+			fullDF := filepath.Join(projectDir, cand)
+			if data, rErr := os.ReadFile(fullDF); rErr == nil {
+				if portOverride > 0 {
+					plan.Port = portOverride
+				} else if plan.Port <= 0 {
+					if parsed := parseDockerfilePort(string(data)); parsed > 0 {
+						plan.Port = parsed
+					} else {
+						plan.Port = 3000
+					}
+				}
+				detect.ApplyDynamicResources(projectDir, plan)
+				return plan, fullDF, false, nil
+			}
+		}
+	}
 	if portOverride > 0 {
 		plan.Port = portOverride
 	}
@@ -409,7 +428,7 @@ func appendNodeInstallSteps(df *strings.Builder, projectDir string) {
 }
 
 func isSyntheticEnvKey(k, v string) bool {
-	if strings.Contains(v, "{{") {
+	if strings.Contains(v, "{{") || v == "<nil>" {
 		return true
 	}
 	ku := strings.ToUpper(strings.TrimSpace(k))
@@ -444,6 +463,132 @@ func isSyntheticStartCmd(provider, startCmd string) bool {
 		return true
 	}
 	return false
+}
+
+func appendEnvExposeCmd(df *strings.Builder, plan *buildplan.Plan, port int) {
+	envKeys := make([]string, 0, len(plan.Env))
+	for k, v := range plan.Env {
+		if !isSyntheticEnvKey(k, v) {
+			envKeys = append(envKeys, k)
+		}
+	}
+	sort.Strings(envKeys)
+	for _, k := range envKeys {
+		df.WriteString(fmt.Sprintf("ENV %s=%q\n", k, plan.Env[k]))
+	}
+	df.WriteString(fmt.Sprintf("EXPOSE %d\n", port))
+
+	startCmd := strings.TrimSpace(plan.StartCmd)
+	if !isSyntheticStartCmd(plan.Provider, startCmd) {
+		if strings.ContainsAny(startCmd, "&|;><$") || strings.Contains(startCmd, "cd ") {
+			b, _ := json.Marshal([]string{"sh", "-c", startCmd})
+			df.WriteString(fmt.Sprintf("CMD %s\n", string(b)))
+		} else {
+			b, _ := json.Marshal(strings.Fields(startCmd))
+			df.WriteString(fmt.Sprintf("CMD %s\n", string(b)))
+		}
+	}
+}
+
+func sanitizeComposeDest(dest string) (string, bool) {
+	d := filepath.ToSlash(filepath.Clean(strings.TrimSpace(dest)))
+	if !strings.HasPrefix(d, "/") || d == "/" || strings.ContainsAny(d, "\"'`\n\r") {
+		return "", false
+	}
+	switch d {
+	case "/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/proc", "/sys", "/dev":
+		return "", false
+	}
+	return d, true
+}
+
+func sanitizeComposeBindSrc(src string) (string, bool) {
+	s := strings.TrimSpace(src)
+	if s == "" || filepath.IsAbs(s) || strings.HasPrefix(s, "/") || strings.ContainsAny(s, "\"'`\n\r") {
+		return "", false
+	}
+	if !strings.HasPrefix(s, "./") && !strings.Contains(s, "/") {
+		return "", false
+	}
+	rel := filepath.ToSlash(filepath.Clean(filepath.FromSlash(s)))
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", false
+	}
+	return rel, true
+}
+
+func appendComposeDockerfile(projectDir string, plan *buildplan.Plan, port int) (string, int) {
+	if port <= 0 {
+		port = 80
+	}
+	base := strings.TrimSpace(plan.ComposeImage)
+	if base == "" {
+		base = resolveBaseImage(plan)
+	}
+
+	type volMount struct {
+		rel    string
+		dest   string
+		hasSrc bool
+		isFile bool
+	}
+	var dirMounts []volMount
+	var fileCopies []volMount
+	seenDest := make(map[string]bool)
+
+	for _, rawVol := range plan.ComposeVolumes {
+		parts := strings.Split(strings.TrimSpace(rawVol), ":")
+		var src, rawDest string
+		if len(parts) == 1 {
+			rawDest = parts[0]
+		} else {
+			src = parts[0]
+			rawDest = parts[1]
+		}
+		dest, ok := sanitizeComposeDest(rawDest)
+		if !ok || seenDest[dest] {
+			continue
+		}
+		seenDest[dest] = true
+
+		if rel, ok := sanitizeComposeBindSrc(src); ok {
+			if info, err := os.Stat(filepath.Join(projectDir, filepath.FromSlash(rel))); err == nil {
+				if !info.IsDir() {
+					fileCopies = append(fileCopies, volMount{rel: rel, dest: dest, hasSrc: true, isFile: true})
+					continue
+				}
+				dirMounts = append(dirMounts, volMount{rel: rel, dest: dest, hasSrc: true})
+				continue
+			}
+		}
+		dirMounts = append(dirMounts, volMount{dest: dest})
+	}
+
+	var df strings.Builder
+	if len(dirMounts) > 0 {
+		df.WriteString("FROM alpine:3.20 AS compose_vols\n")
+		for i, vm := range dirMounts {
+			stageDir := fmt.Sprintf("/compose_vols/%d", i)
+			if vm.hasSrc {
+				copyArgs, _ := json.Marshal([]string{vm.rel, stageDir + "/"})
+				df.WriteString(fmt.Sprintf("COPY %s\n", string(copyArgs)))
+			}
+			df.WriteString(fmt.Sprintf("RUN mkdir -p %s && chmod -R 0777 %s\n", stageDir, stageDir))
+		}
+		df.WriteString("\n")
+	}
+
+	df.WriteString(fmt.Sprintf("FROM %s\n", base))
+	for i, vm := range dirMounts {
+		copyArgs, _ := json.Marshal([]string{fmt.Sprintf("/compose_vols/%d", i), vm.dest})
+		df.WriteString(fmt.Sprintf("COPY --from=compose_vols --chmod=0777 %s\n", string(copyArgs)))
+	}
+	for _, fc := range fileCopies {
+		copyArgs, _ := json.Marshal([]string{fc.rel, fc.dest})
+		df.WriteString(fmt.Sprintf("COPY --chmod=0644 %s\n", string(copyArgs)))
+	}
+	appendEnvExposeCmd(&df, plan, port)
+	return df.String(), port
 }
 
 func appendPhpDockerfile(projectDir string, plan *buildplan.Plan, port int) (string, int) {
@@ -483,34 +628,15 @@ func appendPhpDockerfile(projectDir string, plan *buildplan.Plan, port int) (str
 	df.WriteString("\nFROM phpbase\nWORKDIR /var/www/html\n")
 	df.WriteString("COPY --from=builder /var/www/html /var/www/html\n")
 	df.WriteString("RUN rm -f /var/www/html/.Dockerfile.idlistack && chown -R www-data:www-data /var/www/html\n")
-
-	envKeys := make([]string, 0, len(plan.Env))
-	for k, v := range plan.Env {
-		if !isSyntheticEnvKey(k, v) {
-			envKeys = append(envKeys, k)
-		}
-	}
-	sort.Strings(envKeys)
-	for _, k := range envKeys {
-		df.WriteString(fmt.Sprintf("ENV %s=%q\n", k, plan.Env[k]))
-	}
-	df.WriteString(fmt.Sprintf("EXPOSE %d\n", port))
-
-	if !isSyntheticStartCmd("php", plan.StartCmd) {
-		startCmd := strings.TrimSpace(plan.StartCmd)
-		if strings.ContainsAny(startCmd, "&|;><$") || strings.Contains(startCmd, "cd ") {
-			b, _ := json.Marshal([]string{"sh", "-c", startCmd})
-			df.WriteString(fmt.Sprintf("CMD %s\n", string(b)))
-		} else {
-			b, _ := json.Marshal(strings.Fields(startCmd))
-			df.WriteString(fmt.Sprintf("CMD %s\n", string(b)))
-		}
-	}
+	appendEnvExposeCmd(&df, plan, port)
 	return df.String(), port
 }
 
 func generateDockerfileFromPlan(projectDir string, plan *buildplan.Plan) (string, int) {
 	port := plan.Port
+	if plan.Provider == "compose" || strings.TrimSpace(plan.ComposeImage) != "" {
+		return appendComposeDockerfile(projectDir, plan, port)
+	}
 	if isStaticCaddyPlan(projectDir, plan) {
 		if hasAnyFile(projectDir, "package.json") {
 			// Node-built SPA (e.g. Vite / React / Vue / Astro) -> static Nginx
@@ -598,28 +724,7 @@ func generateDockerfileFromPlan(projectDir string, plan *buildplan.Plan) (string
 		df.WriteString("COPY --from=builder /usr/local /usr/local\n")
 	}
 	df.WriteString(fmt.Sprintf("COPY --from=builder %s %s\n", workdir, workdir))
-	envKeys := make([]string, 0, len(plan.Env))
-	for k, v := range plan.Env {
-		if !isSyntheticEnvKey(k, v) {
-			envKeys = append(envKeys, k)
-		}
-	}
-	sort.Strings(envKeys)
-	for _, k := range envKeys {
-		df.WriteString(fmt.Sprintf("ENV %s=%q\n", k, plan.Env[k]))
-	}
-	df.WriteString(fmt.Sprintf("EXPOSE %d\n", port))
-
-	startCmd := strings.TrimSpace(plan.StartCmd)
-	if !isSyntheticStartCmd(plan.Provider, startCmd) {
-		if strings.ContainsAny(startCmd, "&|;><$") || strings.Contains(startCmd, "cd ") {
-			b, _ := json.Marshal([]string{"sh", "-c", startCmd})
-			df.WriteString(fmt.Sprintf("CMD %s\n", string(b)))
-		} else {
-			b, _ := json.Marshal(strings.Fields(startCmd))
-			df.WriteString(fmt.Sprintf("CMD %s\n", string(b)))
-		}
-	}
+	appendEnvExposeCmd(&df, plan, port)
 	return df.String(), port
 }
 
