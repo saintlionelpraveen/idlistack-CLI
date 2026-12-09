@@ -148,10 +148,18 @@ func (c *FrappeM2MClient) Login(ctx context.Context, email, password string) (*F
 // Verify checks a session token and user enabled state in Frappe via M2M.
 func (c *FrappeM2MClient) Verify(ctx context.Context, token string) (*User, error) {
 	var res struct {
-		Valid  bool   `json:"valid"`
-		UserID string `json:"userId"`
-		Email  string `json:"email"`
-		Role   string `json:"role"`
+		Valid             bool     `json:"valid"`
+		UserID            string   `json:"userId"`
+		Email             string   `json:"email"`
+		Role              string   `json:"role"`
+		AllowedNamespaces []string `json:"allowed_namespaces"`
+		MaxApps           *int     `json:"maxApps"`
+		ActiveApps        *int     `json:"activeApps"`
+		IsCustomQuota     bool     `json:"isCustomQuota"`
+		MaxCpuM           int      `json:"maxCpuM"`
+		MaxMemMi          int      `json:"maxMemMi"`
+		MaxStorageGi      int      `json:"maxStorageGi"`
+		MaxReplicas       int      `json:"maxReplicas"`
 	}
 	if err := c.call(ctx, "idli_cli.api.auth.m2m_verify", map[string]interface{}{
 		"token": token,
@@ -161,11 +169,36 @@ func (c *FrappeM2MClient) Verify(ctx context.Context, token string) (*User, erro
 	if !res.Valid || res.UserID == "" || res.Email == "" {
 		return nil, fmt.Errorf("invalid or expired Frappe session")
 	}
-	return &User{
-		ID:    res.UserID,
-		Email: res.Email,
-		Role:  res.Role,
-	}, nil
+	u := &User{
+		ID:                res.UserID,
+		Email:             res.Email,
+		Role:              res.Role,
+		IsCustomQuota:     res.IsCustomQuota,
+		MaxCpuM:           res.MaxCpuM,
+		MaxMemMi:          res.MaxMemMi,
+		MaxStorageGi:      res.MaxStorageGi,
+		MaxReplicas:       res.MaxReplicas,
+		AllowedNamespaces: res.AllowedNamespaces,
+	}
+	if res.MaxApps != nil {
+		u.MaxApps = *res.MaxApps
+		u.HasMaxApps = true
+	}
+	if res.ActiveApps != nil {
+		u.ActiveApps = *res.ActiveApps
+		u.HasActiveApps = true
+	}
+	return u, nil
+}
+
+// EvictCache removes any cached kubeconfig for userID.
+func (c *FrappeM2MClient) EvictCache(userID string) {
+	if c == nil || userID == "" {
+		return
+	}
+	c.cacheMu.Lock()
+	delete(c.cache, userID)
+	c.cacheMu.Unlock()
 }
 
 // GetTenantKubeconfig fetches (or returns cached in-RAM) short-lived Teleport Proxy

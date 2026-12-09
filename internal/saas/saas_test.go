@@ -299,3 +299,88 @@ func TestFrappeM2MClientAndHealthMode(t *testing.T) {
 		t.Fatalf("expected 1 M2M kubeconfig call due to RAM cache, got %d", kubeCalls)
 	}
 }
+
+func TestDynamicQuotaEnforcementAndM2MPrune(t *testing.T) {
+	maxApps := 2
+	activeApps := 2
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-IdliStack-M2M-Key") != "m2m-secret-xyz" {
+			http.Error(w, `{"message":"Forbidden"}`, http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "idli_cli.api.auth.m2m_verify") {
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"message": map[string]interface{}{
+					"valid":              true,
+					"userId":             "u11223344",
+					"email":              "alice@example.com",
+					"role":               "user",
+					"maxApps":            maxApps,
+					"activeApps":         activeApps,
+					"isCustomQuota":      true,
+					"allowed_namespaces": []string{"saas-u11223344-app1", "saas-u11223344-app2"},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	srv, err := NewServer(ServerConfig{
+		DataDir:        t.TempDir(),
+		FrappeURL:      ts.URL,
+		M2MSecret:      "m2m-secret-xyz",
+		MaxAppsPerUser: 5,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	_ = srv.store.UpsertApp(&AppRecord{
+		OwnerID:    "u11223344",
+		OwnerEmail: "alice@example.com",
+		AppName:    "app1",
+		Slug:       "app1",
+		Namespace:  "saas-u11223344-app1",
+	})
+
+	h := srv.Handler()
+
+	// /api/v1/auth/me reflects Frappe dynamic quota (2/2) instead of static 5
+	meReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	meReq.Header.Set("Authorization", "Bearer tok-123")
+	meW := httptest.NewRecorder()
+	h.ServeHTTP(meW, meReq)
+	if meW.Code != http.StatusOK || !strings.Contains(meW.Body.String(), `"maxApps":2`) || !strings.Contains(meW.Body.String(), `"activeApps":2`) {
+		t.Fatalf("expected dynamic quota 2/2 from /me, got (%d): %s", meW.Code, meW.Body.String())
+	}
+
+	// Deploying a 3rd app fails with 403 quota reached
+	depReq := httptest.NewRequest(http.MethodPost, "/api/v1/deploy?name=app3", strings.NewReader("ignored"))
+	depReq.Header.Set("Authorization", "Bearer tok-123")
+	depW := httptest.NewRecorder()
+	h.ServeHTTP(depW, depReq)
+	if depW.Code != http.StatusForbidden || !strings.Contains(depW.Body.String(), "maximum 2 apps") {
+		t.Fatalf("expected 403 quota error, got (%d): %s", depW.Code, depW.Body.String())
+	}
+
+	// M2M prune deletes user and apps cleanly, rejecting missing secret
+	badPrune := httptest.NewRequest(http.MethodPost, "/api/v1/m2m/prune", strings.NewReader(`{"userId":"u11223344","deleteUser":true}`))
+	badW := httptest.NewRecorder()
+	h.ServeHTTP(badW, badPrune)
+	if badW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on bad M2M key, got %d", badW.Code)
+	}
+
+	okPrune := httptest.NewRequest(http.MethodPost, "/api/v1/m2m/prune", strings.NewReader(`{"userId":"u11223344","email":"alice@example.com","deleteUser":true}`))
+	okPrune.Header.Set("X-IdliStack-M2M-Key", "m2m-secret-xyz")
+	okW := httptest.NewRecorder()
+	h.ServeHTTP(okW, okPrune)
+	if okW.Code != http.StatusOK {
+		t.Fatalf("expected 200 on prune, got (%d): %s", okW.Code, okW.Body.String())
+	}
+	if got := len(srv.store.ListUserApps("u11223344")); got != 0 {
+		t.Fatalf("expected 0 apps after user prune, got %d", got)
+	}
+}

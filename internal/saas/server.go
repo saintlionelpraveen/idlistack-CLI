@@ -2,6 +2,7 @@ package saas
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -72,6 +73,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/deploy", s.requireAuth(s.handleDeploy))
 	mux.HandleFunc("/api/v1/apps", s.requireAuth(s.handleApps))
 	mux.HandleFunc("/api/v1/apps/", s.requireAuth(s.handleAppBySlug))
+	mux.HandleFunc("/api/v1/m2m/prune", s.handleM2MPrune)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -279,13 +281,52 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, u *User) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	apps := s.store.ListUserApps(u.ID)
+	maxApps := s.cfg.MaxAppsPerUser
+	if u.HasMaxApps {
+		maxApps = u.MaxApps
+	}
+	activeApps := len(s.store.ListUserApps(u.ID))
+	if u.HasActiveApps {
+		activeApps = u.ActiveApps
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"userId":     u.ID,
 		"email":      u.Email,
-		"maxApps":    s.cfg.MaxAppsPerUser,
-		"activeApps": len(apps),
+		"maxApps":    maxApps,
+		"activeApps": activeApps,
 	})
+}
+
+func (s *Server) handleM2MPrune(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	expected := strings.TrimSpace(s.cfg.M2MSecret)
+	provided := strings.TrimSpace(r.Header.Get("X-IdliStack-M2M-Key"))
+	if expected == "" || subtle.ConstantTimeCompare([]byte(expected), []byte(provided)) != 1 {
+		writeErr(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
+	var req struct {
+		UserID     string `json:"userId"`
+		Email      string `json:"email"`
+		Slug       string `json:"slug"`
+		Namespace  string `json:"namespace"`
+		DeleteUser bool   `json:"deleteUser"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	if req.DeleteUser {
+		_ = s.store.DeleteUserAndApps(req.UserID, req.Email)
+		s.frappe.EvictCache(req.UserID)
+	} else {
+		_ = s.store.DeleteAppBySlugOrNS(req.UserID, req.Slug, req.Namespace)
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
 }
 
 func (s *Server) handleInspect(w http.ResponseWriter, r *http.Request, _ *User) {
@@ -360,7 +401,23 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request, u *User) {
 
 	// Enforce per-user quota if this is a brand-new app
 	existingRec, alreadyExists := s.store.GetUserApp(u.ID, slug)
-	if !alreadyExists {
+	if s.frappe != nil && u.HasMaxApps {
+		targetNS := TenantNamespace(u.ID, slug)
+		nsActive := false
+		for _, ns := range u.AllowedNamespaces {
+			if ns == targetNS {
+				nsActive = true
+				break
+			}
+		}
+		if !nsActive {
+			enforcedForUser := u.Role != "admin" || u.IsCustomQuota || u.MaxApps == 0
+			if enforcedForUser && u.ActiveApps >= u.MaxApps {
+				writeErr(w, http.StatusForbidden, fmt.Sprintf("quota reached: maximum %d apps per account (delete an old app or ask admin to raise your quota)", u.MaxApps))
+				return
+			}
+		}
+	} else if !alreadyExists {
 		apps := s.store.ListUserApps(u.ID)
 		if len(apps) >= s.cfg.MaxAppsPerUser {
 			writeErr(w, http.StatusForbidden, fmt.Sprintf("quota reached: maximum %d apps per account (delete an old app first)", s.cfg.MaxAppsPerUser))

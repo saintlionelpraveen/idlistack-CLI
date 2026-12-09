@@ -19,12 +19,22 @@ import (
 
 // User represents a registered SaaS tenant account.
 type User struct {
-	ID           string    `json:"id"`
-	Email        string    `json:"email"`
-	SaltHex      string    `json:"saltHex"`
-	PasswordHash string    `json:"passwordHash"`
-	Role         string    `json:"role"`
-	CreatedAt    time.Time `json:"createdAt"`
+	ID                string    `json:"id"`
+	Email             string    `json:"email"`
+	SaltHex           string    `json:"saltHex"`
+	PasswordHash      string    `json:"passwordHash"`
+	Role              string    `json:"role"`
+	CreatedAt         time.Time `json:"createdAt"`
+	MaxApps           int       `json:"-"`
+	HasMaxApps        bool      `json:"-"`
+	ActiveApps        int       `json:"-"`
+	HasActiveApps     bool      `json:"-"`
+	IsCustomQuota     bool      `json:"-"`
+	MaxCpuM           int       `json:"-"`
+	MaxMemMi          int       `json:"-"`
+	MaxStorageGi      int       `json:"-"`
+	MaxReplicas       int       `json:"-"`
+	AllowedNamespaces []string  `json:"-"`
 }
 
 // AppRecord stores metadata and env vars for a tenant deployment.
@@ -351,6 +361,44 @@ func (s *Store) DeleteApp(userID, slug string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.state.Apps, appKey(userID, slug))
+	return s.saveLocked()
+}
+
+// DeleteAppBySlugOrNS removes an app matching userID+slug or namespace.
+func (s *Store) DeleteAppBySlugOrNS(userID, slug, ns string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if userID != "" && slug != "" {
+		delete(s.state.Apps, appKey(userID, slug))
+	}
+	if ns != "" {
+		for k, app := range s.state.Apps {
+			if app.Namespace == ns && (userID == "" || app.OwnerID == userID) {
+				delete(s.state.Apps, k)
+			}
+		}
+	}
+	return s.saveLocked()
+}
+
+// DeleteUserAndApps purges a user record and all of their app records from state.json.
+func (s *Store) DeleteUserAndApps(userID, email string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	normEmail := normalizeEmail(email)
+	if normEmail != "" {
+		delete(s.state.Users, normEmail)
+	}
+	for k, u := range s.state.Users {
+		if (userID != "" && u.ID == userID) || (normEmail != "" && normalizeEmail(u.Email) == normEmail) {
+			delete(s.state.Users, k)
+		}
+	}
+	for k, app := range s.state.Apps {
+		if (userID != "" && app.OwnerID == userID) || (normEmail != "" && normalizeEmail(app.OwnerEmail) == normEmail) {
+			delete(s.state.Apps, k)
+		}
+	}
 	return s.saveLocked()
 }
 

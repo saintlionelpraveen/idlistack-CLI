@@ -53,11 +53,15 @@ func (m *K8sManager) kubectlCmd(ctx context.Context, kcPath string, args ...stri
 	return exec.CommandContext(ctx, "kubectl", args...)
 }
 
-func (m *K8sManager) withKubeconfig(ctx context.Context, userID, authToken, appName, slug string, ensureNS bool, fn func(kcPath string) error) error {
+func (m *K8sManager) withKubeconfig(ctx context.Context, userID, authToken, appName, slug string, ensureNS bool, fn func(kcPath string) error, maxAppsOverride ...int) error {
 	if m.frappe == nil {
 		return fn("")
 	}
-	kcBytes, err := m.frappe.GetTenantKubeconfig(ctx, userID, authToken, appName, slug, ensureNS, m.maxApps)
+	effMax := m.maxApps
+	if len(maxAppsOverride) > 0 && maxAppsOverride[0] >= 0 {
+		effMax = maxAppsOverride[0]
+	}
+	kcBytes, err := m.frappe.GetTenantKubeconfig(ctx, userID, authToken, appName, slug, ensureNS, effMax)
 	if err != nil {
 		return err
 	}
@@ -146,6 +150,20 @@ func yamlQuote(s string) string {
 	return string(b)
 }
 
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
 func randomHex(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
@@ -184,6 +202,11 @@ func (m *K8sManager) Deploy(ctx context.Context, p DeployParams) (*AppRecord, er
 		p.LogFn("Authenticating with Frappe & requesting ephemeral Teleport M2M kubeconfig...")
 	}
 
+	maxAppsForDeploy := m.maxApps
+	if p.User != nil && p.User.HasMaxApps {
+		maxAppsForDeploy = p.User.MaxApps
+	}
+
 	var deployedReplicas int
 	err := m.withKubeconfig(ctx, p.User.ID, p.AuthToken, p.AppName, p.Slug, true, func(kcPath string) error {
 		if m.frappe == nil {
@@ -209,6 +232,17 @@ func (m *K8sManager) Deploy(ctx context.Context, p DeployParams) (*AppRecord, er
 
 		topo := k8s.DetectClusterTopologyWithKubeconfig(ctx, kcPath)
 		replicas, maxReplicas := k8s.ResolveReplicaPlan(topo.WorkerCount, 0, p.Plan, false)
+		if p.User != nil && p.User.MaxReplicas > 0 {
+			if maxReplicas > p.User.MaxReplicas {
+				maxReplicas = p.User.MaxReplicas
+			}
+			if replicas > maxReplicas {
+				replicas = maxReplicas
+			}
+			if replicas < 1 {
+				replicas = 1
+			}
+		}
 		deployedReplicas = replicas
 		cpuReq, memReq, cpuLim, memLim := k8s.ResolvePlanQuantities(p.Plan)
 		storageSize, storageClassClause := k8s.ResolveStorageSpec(p.Plan, topo.HasLonghorn)
@@ -248,6 +282,52 @@ func (m *K8sManager) Deploy(ctx context.Context, p DeployParams) (*AppRecord, er
 			quotaReqMemMi += 32
 			quotaLimCPUm += 200
 			quotaLimMemMi += 256
+		}
+		if p.User != nil {
+			if p.User.MaxCpuM > 0 {
+				quotaLimCPUm = p.User.MaxCpuM
+				if quotaReqCPUm > quotaLimCPUm {
+					quotaReqCPUm = quotaLimCPUm * 6 / 10
+					if quotaReqCPUm < 25 {
+						quotaReqCPUm = minInt(25, quotaLimCPUm)
+					}
+				}
+				if replicas*k8s.ParseCPUMillis(cpuLim) > quotaLimCPUm {
+					perPodCPU := quotaLimCPUm / maxInt(1, replicas)
+					if perPodCPU < 25 {
+						perPodCPU = 25
+					}
+					cpuLim = fmt.Sprintf("%dm", perPodCPU)
+					if k8s.ParseCPUMillis(cpuReq) > perPodCPU {
+						cpuReq = fmt.Sprintf("%dm", maxInt(10, perPodCPU/2))
+					}
+				}
+			}
+			if p.User.MaxMemMi > 0 {
+				quotaLimMemMi = p.User.MaxMemMi
+				if quotaReqMemMi > quotaLimMemMi {
+					quotaReqMemMi = quotaLimMemMi * 6 / 10
+					if quotaReqMemMi < 32 {
+						quotaReqMemMi = minInt(32, quotaLimMemMi)
+					}
+				}
+				if replicas*k8s.ParseMemoryMi(memLim) > quotaLimMemMi {
+					perPodMem := quotaLimMemMi / maxInt(1, replicas)
+					if perPodMem < 32 {
+						perPodMem = 32
+					}
+					memLim = fmt.Sprintf("%dMi", perPodMem)
+					if k8s.ParseMemoryMi(memReq) > perPodMem {
+						memReq = fmt.Sprintf("%dMi", maxInt(16, perPodMem/2))
+					}
+				}
+			}
+			if p.User.MaxStorageGi > 0 {
+				quotaStorage = fmt.Sprintf("%dGi", p.User.MaxStorageGi)
+				if needsPostgres && k8s.ParseMemoryMi(storageSize) > p.User.MaxStorageGi*1024 {
+					storageSize = quotaStorage
+				}
+			}
 		}
 
 		if p.LogFn != nil {
@@ -604,7 +684,7 @@ spec:
 			return fmt.Errorf("deployment did not become ready within timeout")
 		}
 		return nil
-	})
+	}, maxAppsForDeploy)
 	if err != nil {
 		return nil, err
 	}
