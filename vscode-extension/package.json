@@ -1,8 +1,8 @@
 {
   "name": "idlistack-vscode",
   "displayName": "IdliStack Cloud",
-  "description": "Zero-config one-click HA cloud deployments from VS Code via Frappe + Teleport M2M onto multi-worker K3s — no local Docker, kubectl, or Helm required.",
-  "version": "2.1.2",
+  "description": "Zero-config one-click HA cloud deployments from VS Code & Antigravity IDE with Sidebar Deploy Widget and interactive Yes/Deploy prompts.",
+  "version": "2.5.0",
   "publisher": "idlistack",
   "license": "MIT",
   "engines": {
@@ -25,11 +25,35 @@
     "url": "https://github.com/saintlionelpraveen/Idlistack-CLI"
   },
   "activationEvents": [
-    "onStartupFinished"
+    "onStartupFinished",
+    "onView:idlistack.cloudWidget"
   ],
   "main": "./extension.js",
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "idlistack-cloud",
+          "title": "IdliStack Cloud",
+          "icon": "activity-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "idlistack-cloud": [
+        {
+          "type": "webview",
+          "id": "idlistack.cloudWidget",
+          "name": "Deploy & Manage"
+        }
+      ]
+    },
     "commands": [
+      {
+        "command": "idlistack.openPanel",
+        "title": "IdliStack: Open Cloud Sidebar Widget",
+        "icon": "$(layout-sidebar-left)"
+      },
       {
         "command": "idlistack.login",
         "title": "IdliStack: Sign In / Create Cloud Account",
@@ -79,16 +103,6 @@
         "command": "idlistack.logout",
         "title": "IdliStack: Sign Out",
         "icon": "$(sign-out)"
-      },
-      {
-        "command": "idlistack.init",
-        "title": "IdliStack: Initialize Local Project (CLI Mode)",
-        "icon": "$(file-code)"
-      },
-      {
-        "command": "idlistack.terminal",
-        "title": "IdliStack: Open Terminal (CLI Mode)",
-        "icon": "$(terminal)"
       }
     ],
     "menus": {
@@ -132,24 +146,15 @@
     "configuration": {
       "title": "IdliStack",
       "properties": {
-        "idlistack.mode": {
-          "type": "string",
-          "enum": [
-            "cloud",
-            "local"
-          ],
-          "default": "cloud",
-          "description": "Deployment mode: 'cloud' deploys remotely via IdliStack Cloud SaaS; 'local' invokes the local idlistack CLI."
-        },
         "idlistack.cloudUrl": {
           "type": "string",
           "default": "https://16.179.218.223.sslip.io",
           "description": "IdliStack Cloud SaaS Control Plane URL"
         },
-        "idlistack.frappeUrl": {
+        "idlistack.portalUrl": {
           "type": "string",
-          "default": "http://frappe.localhost",
-          "description": "Frappe Auth Portal URL (used only when idlistack.mode is set to 'local')"
+          "default": "https://16.179.218.223.sslip.io/console",
+          "description": "IdliStack Cloud Web Console URL (opens when clicking Portal)"
         }
       }
     }

@@ -1,0 +1,14 @@
+{
+  "name": "idlistack",
+  "displayName": "IdliStack Cloud",
+  "version": "2.5.0",
+  "description": "Zero-config cloud deployments from Antigravity IDE onto IdliStack Cloud (Frappe + Teleport M2M, BuildKit to Docker Hub, HA K3s).",
+  "logo": "assets/logo.png",
+  "author": "IdliStack",
+  "repository": "https://github.com/saintlionelpraveen/Idlistack-CLI",
+  "suggestedPrompts": [
+    "Deploy this application to IdliStack Cloud",
+    "Check status and live URL of my IdliStack deployments",
+    "Stream live logs for my deployed IdliStack app"
+  ]
+}

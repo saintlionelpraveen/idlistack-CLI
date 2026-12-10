@@ -9,22 +9,24 @@ Zero-configuration high-availability cloud deployments directly from VS Code ont
 - **Automatic High Availability & Multi-Worker Balancing:** Stateless deployments run **HA replicas across worker nodes** (`topologySpreadConstraints` + `podAntiAffinity`), protected by a **`PodDisruptionBudget`** (`minAvailable: 1`) and **`HorizontalPodAutoscaler`** (`2 -> 4` replicas).
 - **Managed HA Databases:** Automatically detects and provisions **PostgreSQL** (`Longhorn` replicated storage) and **Redis** when required.
 - **Zero-Trust Frappe + Teleport M2M Auth:** Accounts live in Frappe (`CLI-User Session`, `CLI-Namespace`, `CLI-Audit Log`), and all Kubernetes deployments run strictly via short-lived (`10m`) scoped Teleport Proxy kubeconfigs — end users never touch K3s or Teleport directly.
+- **Docker Hub OCI Image Delivery:** Every build pushes its compiled OCI image via BuildKit directly to the configured Docker Hub registry tagged with `<username>-<app>-<timestamp>`.
+- **Activity Bar Deploy Widget & Confirmation Controls (`v2.5.0`):** Open the **IdliStack Cloud** sidebar panel right inside VS Code or Antigravity IDE to sign in, inspect your stack/tier, confirm with **`Yes, Deploy Now`**, watch streaming build logs, open the Console Portal (`/console`), and manage live apps with one click.
+- **Antigravity IDE Skill Auto-Install:** On startup, the extension automatically installs the `idlistack` Antigravity plugin (`~/.gemini/config/plugins/idlistack/`) so saying `"deploy"` in Antigravity IDE pops interactive login and **`Yes — Deploy`** widgets using the shared session.
 - **Public Live URLs:** Every deployment gets an isolated namespace (`saas-<userId>-<slug>`) with dynamic quotas and an instant public URL (`http://<app>-<tenant>.16-179-218-223.sslip.io`).
-- **Live Streaming Logs & Env Vars:** Watch container build/rollout logs, tail runtime logs, manage secrets (`IdliStack: Manage Environment Variables`), and tear down deployments directly inside VS Code or on the web dashboard (`https://16.179.218.223.sslip.io`).
+- **Live Streaming Logs & Env Vars:** Watch container build/rollout logs, tail runtime logs, manage secrets (`IdliStack: Manage Environment Variables`), and tear down deployments directly inside VS Code or on the web console (`https://16.179.218.223.sslip.io/console`).
 
 ## Quick Start
 
-1. Click **`IdliStack Cloud (Sign In)`** in the bottom status bar (or run `IdliStack: Sign In / Create Cloud Account`).
-2. Open your project folder and run **`IdliStack: Deploy App (Up)`** (`Ctrl+Shift+P` / `Cmd+Shift+P` or right-click Explorer).
+1. Click **`IdliStack Cloud (Sign In)`** in the bottom status bar (or open the **IdliStack Cloud** sidebar icon).
+2. Open your project folder and click **`Deploy Workspace`** -> **`Yes, Deploy Now`** (or run `IdliStack: Deploy App (Up)`).
 3. Click **`Open App`** in the notification once the HA rollout completes.
 
 ## Settings
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |
-| `idlistack.mode` | `"cloud"` | `"cloud"` for remote SaaS deployments; `"local"` to run local `idlistack` CLI |
 | `idlistack.cloudUrl` | `https://16.179.218.223.sslip.io` | SaaS Control Plane endpoint |
-| `idlistack.frappeUrl` | `http://frappe.localhost` | Used only in `"local"` CLI mode |
+| `idlistack.portalUrl` | `https://16.179.218.223.sslip.io/console` | Cloud Web Console URL |
 
 ## License
 

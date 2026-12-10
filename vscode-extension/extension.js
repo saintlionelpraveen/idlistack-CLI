@@ -2,10 +2,10 @@ const vscode = require('vscode');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const cp = require('child_process');
 const http = require('http');
 const https = require('https');
 const zlib = require('zlib');
+const { CloudSidebarProvider } = require('./sidebarWidget');
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const DEFAULT_IGNORE_DIRS = new Set([
@@ -17,10 +17,14 @@ const DEFAULT_IGNORE_FILES = new Set(['.DS_Store', 'Thumbs.db']);
 
 function getConfig() {
     const cfg = vscode.workspace.getConfiguration('idlistack');
-    const mode = cfg.get('mode') || 'cloud';
     const cloudUrl = (cfg.get('cloudUrl') || 'https://16.179.218.223.sslip.io').replace(/\/+$/, '');
-    const frappeUrl = (cfg.get('frappeUrl') || 'http://frappe.localhost').replace(/\/+$/, '');
-    return { mode, cloudUrl, frappeUrl };
+    const defaultPortal = 'https://16.179.218.223.sslip.io/console';
+    const rawPortal = String(cfg.get('portalUrl') || '').trim();
+    const portalUrl = (rawPortal && rawPortal !== defaultPortal
+        ? rawPortal
+        : `${cloudUrl}/console`
+    ).replace(/\/+$/, '');
+    return { cloudUrl, portalUrl };
 }
 
 function getWorkspaceRoot() {
@@ -262,38 +266,89 @@ function streamDeploySSE(baseUrl, apiPath, token, archiveBuf, onEvent, abortSign
     });
 }
 
-// Local CLI resolution (used ONLY when user explicitly sets idlistack.mode = "local")
-function resolveLocalCliPath() {
-    const isWin = os.platform() === 'win32';
-    const binName = isWin ? 'idlistack.exe' : 'idlistack';
-    if (!isWin) {
-        const usrLocal = path.join('/usr', 'local', 'bin', binName);
-        if (fs.existsSync(usrLocal)) return usrLocal;
-    }
-    const userLocal = path.join(os.homedir(), '.local', 'bin', binName);
-    if (fs.existsSync(userLocal)) return userLocal;
-    try {
-        const out = cp.execSync(isWin ? `where ${binName}` : `which ${binName}`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-        if (out) return out.split('\n')[0].trim();
-    } catch (_) {}
-    return binName;
+function sharedAuthPath() {
+    return path.join(os.homedir(), '.idlistack', 'cloud-auth.json');
 }
 
-function runLocalCliCommand(args) {
-    const rootPath = getWorkspaceRoot();
-    const { frappeUrl } = getConfig();
-    const cli = resolveLocalCliPath();
-    let term = vscode.window.terminals.find(t => t.name === 'IdliStack');
-    if (!term) {
-        term = vscode.window.createTerminal({
-            name: 'IdliStack',
-            cwd: rootPath || undefined,
-            env: { IDLISTACK_FRAPPE_URL: frappeUrl }
-        });
+function readSharedCloudAuth(expectedCloudUrl) {
+    try {
+        const p = sharedAuthPath();
+        if (!fs.existsSync(p)) return null;
+        const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+        if (!parsed || !parsed.token) return null;
+        const storedUrl = String(parsed.cloudUrl || '').replace(/\/+$/, '');
+        if (storedUrl && expectedCloudUrl && storedUrl !== expectedCloudUrl) return null;
+        return { token: String(parsed.token), email: String(parsed.email || '') };
+    } catch (_) {
+        return null;
     }
-    term.show(true);
-    if (rootPath) term.sendText(`cd "${rootPath}"`);
-    term.sendText(`"${cli}" ${args}`);
+}
+
+function writeSharedCloudAuth(token, email, cloudUrl) {
+    try {
+        const dir = path.join(os.homedir(), '.idlistack');
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const p = sharedAuthPath();
+        const body = JSON.stringify({
+            token,
+            email: email || '',
+            cloudUrl: (cloudUrl || '').replace(/\/+$/, ''),
+            updatedAt: new Date().toISOString()
+        }, null, 2);
+        fs.writeFileSync(p, body, { mode: 0o600 });
+        try { fs.chmodSync(p, 0o600); } catch (_) {}
+    } catch (_) {}
+}
+
+function clearSharedCloudAuth() {
+    try {
+        const p = sharedAuthPath();
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+    } catch (_) {}
+}
+
+function copyDirRecursive(srcDir, destDir) {
+    fs.mkdirSync(destDir, { recursive: true, mode: 0o755 });
+    for (const ent of fs.readdirSync(srcDir, { withFileTypes: true })) {
+        const srcPath = path.join(srcDir, ent.name);
+        const destPath = path.join(destDir, ent.name);
+        if (ent.isDirectory()) {
+            copyDirRecursive(srcPath, destPath);
+        } else if (ent.isFile()) {
+            fs.copyFileSync(srcPath, destPath);
+            if (ent.name.endsWith('.cjs') || ent.name.endsWith('.mjs') || ent.name.endsWith('.sh')) {
+                try { fs.chmodSync(destPath, 0o755); } catch (_) {}
+            }
+        }
+    }
+}
+
+function installAntigravityPlugin(context, output) {
+    try {
+        const srcDir = path.join(context.extensionPath, 'antigravity-plugin');
+        if (!fs.existsSync(srcDir)) return;
+
+        const destDir = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'idlistack');
+        const extVersion = String((context.extension && context.extension.packageJSON && context.extension.packageJSON.version) || '2.5.0');
+        const markerPath = path.join(destDir, '.extension-version');
+        const skillPath = path.join(destDir, 'skills', 'idlistack-deploy', 'SKILL.md');
+
+        if (fs.existsSync(markerPath) && fs.existsSync(skillPath)) {
+            const current = fs.readFileSync(markerPath, 'utf8').trim();
+            if (current === extVersion) return;
+        }
+
+        fs.rmSync(destDir, { recursive: true, force: true });
+        copyDirRecursive(srcDir, destDir);
+        fs.writeFileSync(markerPath, extVersion + '\n', 'utf8');
+        if (output) {
+            output.appendLine(`[IdliStack] Auto-installed Antigravity IDE plugin (${extVersion}) -> ${destDir}`);
+        }
+    } catch (err) {
+        if (output) {
+            output.appendLine(`[IdliStack] Note: could not auto-install Antigravity plugin: ${err && err.message ? err.message : err}`);
+        }
+    }
 }
 
 /**
@@ -305,22 +360,42 @@ function activate(context) {
     statusBar.command = 'idlistack.menu';
     let activeLogAbort = null;
 
+    installAntigravityPlugin(context, output);
+
     async function getCloudAuth() {
-        const token = await context.secrets.get('idlistack.cloudToken');
-        const email = context.globalState.get('idlistack.cloudEmail') || '';
-        return token ? { token, email } : null;
+        const { cloudUrl } = getConfig();
+        let token = await context.secrets.get('idlistack.cloudToken');
+        let email = context.globalState.get('idlistack.cloudEmail') || '';
+        if (token) {
+            if (!fs.existsSync(sharedAuthPath())) {
+                writeSharedCloudAuth(token, email, cloudUrl);
+            }
+            return { token, email };
+        }
+        const shared = readSharedCloudAuth(cloudUrl);
+        if (shared && shared.token) {
+            await context.secrets.store('idlistack.cloudToken', shared.token);
+            await context.globalState.update('idlistack.cloudEmail', shared.email || '');
+            return shared;
+        }
+        return null;
     }
 
     async function saveCloudAuth(token, email) {
+        const { cloudUrl } = getConfig();
         await context.secrets.store('idlistack.cloudToken', token);
         await context.globalState.update('idlistack.cloudEmail', email);
+        writeSharedCloudAuth(token, email, cloudUrl);
         await refreshStatusBar();
+        if (sidebarProvider) sidebarProvider.pushState().catch(() => {});
     }
 
     async function clearCloudAuth() {
         await context.secrets.delete('idlistack.cloudToken');
         await context.globalState.update('idlistack.cloudEmail', '');
+        clearSharedCloudAuth();
         await refreshStatusBar();
+        if (sidebarProvider) sidebarProvider.pushState().catch(() => {});
     }
 
     function isAuthFailure(err) {
@@ -346,13 +421,7 @@ function activate(context) {
     }
 
     async function refreshStatusBar() {
-        const { mode, cloudUrl } = getConfig();
-        if (mode === 'local') {
-            statusBar.text = '$(terminal) IdliStack (Local CLI)';
-            statusBar.tooltip = 'IdliStack Local CLI Mode\nClick to open menu';
-            statusBar.show();
-            return;
-        }
+        const { cloudUrl } = getConfig();
         const auth = await getCloudAuth();
         if (auth && auth.token) {
             statusBar.text = `$(cloud) IdliStack (${auth.email || 'Connected'})`;
@@ -365,17 +434,17 @@ function activate(context) {
     }
 
     async function interactiveCloudLogin() {
-        const { cloudUrl } = getConfig();
+        const { cloudUrl, portalUrl } = getConfig();
         const choice = await vscode.window.showQuickPick([
             { label: '$(person-add) Create Cloud Account', id: 'register', detail: `Register in Frappe Auth via ${cloudUrl}` },
             { label: '$(sign-in) Sign In with Email & Password', id: 'login', detail: `Authenticate with Frappe M2M at ${cloudUrl}` },
-            { label: '$(key) Paste API Token', id: 'token', detail: 'Use session token from the IdliStack Cloud web portal' },
-            { label: '$(link-external) Open Cloud Web Portal', id: 'web', detail: cloudUrl }
+            { label: '$(key) Paste API Token', id: 'token', detail: `Use session token from ${portalUrl}` },
+            { label: '$(link-external) Open Cloud Web Portal', id: 'web', detail: portalUrl }
         ], { placeHolder: 'Authenticate with IdliStack Cloud (Frappe + Teleport M2M)' });
         if (!choice) return null;
 
         if (choice.id === 'web') {
-            await vscode.env.openExternal(vscode.Uri.parse(cloudUrl));
+            await vscode.env.openExternal(vscode.Uri.parse(portalUrl));
             return null;
         }
         if (choice.id === 'token') {
@@ -452,27 +521,57 @@ function activate(context) {
         return pick ? pick.app : null;
     }
 
+    const sidebarProvider = new CloudSidebarProvider({
+        getConfig,
+        getWorkspaceRoot,
+        sanitizeAppName,
+        getCloudAuth,
+        saveCloudAuth,
+        clearCloudAuth,
+        isAuthFailure,
+        packWorkspaceTarGz,
+        uploadArchiveJSON,
+        streamDeploySSE,
+        requestJSON,
+        output
+    });
+
     context.subscriptions.push(
         output,
         statusBar,
+        vscode.window.registerWebviewViewProvider(
+            'idlistack.cloudWidget',
+            sidebarProvider,
+            { webviewOptions: { retainContextWhenHidden: true } }
+        ),
         vscode.workspace.onDidChangeConfiguration(e => {
-            if (e.affectsConfiguration('idlistack')) refreshStatusBar();
+            if (e.affectsConfiguration('idlistack')) {
+                refreshStatusBar();
+                sidebarProvider.pushState().catch(() => {});
+            }
+        }),
+        vscode.window.onDidChangeWindowState(e => {
+            if (e.focused) {
+                refreshStatusBar();
+                sidebarProvider.pushState().catch(() => {});
+            }
+        }),
+
+        vscode.commands.registerCommand('idlistack.openPanel', async () => {
+            await vscode.commands.executeCommand('idlistack.cloudWidget.focus');
         }),
 
         vscode.commands.registerCommand('idlistack.login', async () => {
-            if (getConfig().mode === 'local') return runLocalCliCommand('login');
             try { await interactiveCloudLogin(); } catch (e) { vscode.window.showErrorMessage(`IdliStack Sign In failed: ${e.message}`); }
         }),
 
         vscode.commands.registerCommand('idlistack.logout', async () => {
-            if (getConfig().mode === 'local') return runLocalCliCommand('logout');
             await clearCloudAuth();
             vscode.window.showInformationMessage('Signed out from IdliStack Cloud.');
         }),
 
         vscode.commands.registerCommand('idlistack.whoami', async () => {
-            const { mode, cloudUrl } = getConfig();
-            if (mode === 'local') return runLocalCliCommand('whoami');
+            const { cloudUrl } = getConfig();
             try {
                 const auth = await ensureCloudAuth();
                 if (!auth) return;
@@ -488,14 +587,12 @@ function activate(context) {
         }),
 
         vscode.commands.registerCommand('idlistack.admin', async () => {
-            const { mode, cloudUrl } = getConfig();
-            if (mode === 'local') return runLocalCliCommand('admin');
-            await vscode.env.openExternal(vscode.Uri.parse(cloudUrl));
+            const { portalUrl } = getConfig();
+            await vscode.env.openExternal(vscode.Uri.parse(portalUrl));
         }),
 
         vscode.commands.registerCommand('idlistack.inspect', async () => {
-            const { mode, cloudUrl } = getConfig();
-            if (mode === 'local') return runLocalCliCommand('up --inspect');
+            const { cloudUrl } = getConfig();
             const root = getWorkspaceRoot();
             if (!root) return vscode.window.showWarningMessage('Open a project folder first.');
             try {
@@ -518,8 +615,7 @@ function activate(context) {
         }),
 
         vscode.commands.registerCommand('idlistack.up', async () => {
-            const { mode, cloudUrl } = getConfig();
-            if (mode === 'local') return runLocalCliCommand('up');
+            const { cloudUrl } = getConfig();
             const root = getWorkspaceRoot();
             if (!root) return vscode.window.showWarningMessage('Open a project folder first.');
 
@@ -540,6 +636,38 @@ function activate(context) {
                 output.appendLine(`=== IdliStack Cloud Deploy: ${appName} ===`);
                 output.appendLine(`Target Cloud: ${cloudUrl}`);
 
+                const { archive, fileCount } = packWorkspaceTarGz(root);
+                output.appendLine(`Packed ${fileCount} files (${(archive.length / 1024).toFixed(1)} KB). Inspecting build plan...`);
+
+                const [plan, health] = await vscode.window.withProgress({
+                    location: vscode.ProgressLocation.Notification,
+                    title: `IdliStack: Inspecting ${appName}`,
+                    cancellable: false
+                }, async () => Promise.all([
+                    uploadArchiveJSON(cloudUrl, '/api/v1/inspect', auth.token, archive),
+                    requestJSON(cloudUrl, 'GET', '/healthz', null).catch(() => ({}))
+                ]));
+
+                const r = plan.resources || {};
+                output.appendLine(`[inspect] Stack: ${plan.stack} | Runtime: ${plan.runtime || '-'} | Tier: ${r.tier || 'standard'} | Port: ${plan.port}`);
+
+                const summaryLines = [
+                    `Stack: ${plan.stack || 'auto'}${plan.runtime ? ' (' + plan.runtime + ')' : ''}`,
+                    `Tier: ${r.tier || 'standard'} (${r.cpu || '-'} CPU, ${r.memory || '-'} RAM)`,
+                    `Port: ${plan.port || 8080}`,
+                    health.registry ? `Registry: ${health.registry}` : ''
+                ].filter(Boolean).join('\n');
+
+                const confirmDeploy = await vscode.window.showInformationMessage(
+                    `Can I deploy "${appName.trim()}" to IdliStack Cloud?\n\n${summaryLines}`,
+                    { modal: true },
+                    'Yes, Deploy'
+                );
+                if (confirmDeploy !== 'Yes, Deploy') {
+                    output.appendLine('Deployment cancelled by user.');
+                    return;
+                }
+
                 const result = await vscode.window.withProgress({
                     location: vscode.ProgressLocation.Notification,
                     title: `IdliStack: Deploying ${appName}`,
@@ -548,10 +676,6 @@ function activate(context) {
                     const ac = new AbortController();
                     cancelToken.onCancellationRequested(() => ac.abort());
 
-                    progress.report({ message: 'Packing workspace...' });
-                    const { archive, fileCount } = packWorkspaceTarGz(root);
-                    output.appendLine(`Packed ${fileCount} files (${(archive.length / 1024).toFixed(1)} KB). Uploading...`);
-
                     progress.report({ message: 'Building & deploying on cluster...' });
                     const endpoint = `/api/v1/deploy?name=${encodeURIComponent(appName.trim())}`;
                     return await streamDeploySSE(cloudUrl, endpoint, auth.token, archive, (ev) => {
@@ -559,7 +683,12 @@ function activate(context) {
                     }, ac.signal);
                 });
 
+                sidebarProvider.pushState().catch(() => {});
+
                 output.appendLine(`\nDEPLOYED: ${result.url}`);
+                if (result.app && result.app.image) {
+                    output.appendLine(`OCI Image: ${result.app.image}`);
+                }
                 let replicaBadge = '';
                 try {
                     if (result.app && result.app.slug) {
@@ -586,8 +715,7 @@ function activate(context) {
         }),
 
         vscode.commands.registerCommand('idlistack.status', async () => {
-            const { mode, cloudUrl } = getConfig();
-            if (mode === 'local') return runLocalCliCommand('status');
+            const { cloudUrl } = getConfig();
             try {
                 const auth = await ensureCloudAuth();
                 if (!auth) return;
@@ -597,6 +725,9 @@ function activate(context) {
                 output.appendLine(`\n=== Status: ${app.appName} ===`);
                 output.appendLine(`URL:       ${app.url}`);
                 output.appendLine(`Namespace: ${app.namespace}`);
+                if (app.image) {
+                    output.appendLine(`Image:     ${app.image}`);
+                }
                 output.appendLine(`State:     ${app.state} (${app.readyReplicas}/${app.desiredReplicas})`);
                 for (const p of (app.pods || [])) {
                     output.appendLine(`  Pod ${p.name}: ${p.phase} (${p.ready}) on ${p.node} age=${p.age}`);
@@ -609,13 +740,14 @@ function activate(context) {
             }
         }),
 
-        vscode.commands.registerCommand('idlistack.logs', async () => {
-            const { mode, cloudUrl } = getConfig();
-            if (mode === 'local') return runLocalCliCommand('logs');
+        vscode.commands.registerCommand('idlistack.logs', async (targetApp) => {
+            const { cloudUrl } = getConfig();
             try {
                 const auth = await ensureCloudAuth();
                 if (!auth) return;
-                const app = await pickCloudApp(auth.token, cloudUrl, 'Select deployed app to stream logs');
+                const app = (targetApp && targetApp.slug)
+                    ? targetApp
+                    : await pickCloudApp(auth.token, cloudUrl, 'Select deployed app to stream logs');
                 if (!app) return;
                 if (activeLogAbort) { activeLogAbort.abort(); activeLogAbort = null; }
 
@@ -646,13 +778,14 @@ function activate(context) {
             }
         }),
 
-        vscode.commands.registerCommand('idlistack.env', async () => {
-            const { mode, cloudUrl } = getConfig();
-            if (mode === 'local') return runLocalCliCommand('env list');
+        vscode.commands.registerCommand('idlistack.env', async (targetApp) => {
+            const { cloudUrl } = getConfig();
             try {
                 const auth = await ensureCloudAuth();
                 if (!auth) return;
-                const app = await pickCloudApp(auth.token, cloudUrl, 'Select app to manage environment variables');
+                const app = (targetApp && targetApp.slug)
+                    ? targetApp
+                    : await pickCloudApp(auth.token, cloudUrl, 'Select app to manage environment variables');
                 if (!app) return;
                 const cur = await requestJSON(cloudUrl, 'GET', `/api/v1/apps/${encodeURIComponent(app.slug)}/env`, auth.token);
                 const envMap = Object.assign({}, cur.env || {});
@@ -689,8 +822,7 @@ function activate(context) {
         }),
 
         vscode.commands.registerCommand('idlistack.down', async () => {
-            const { mode, cloudUrl } = getConfig();
-            if (mode === 'local') return runLocalCliCommand('down');
+            const { cloudUrl } = getConfig();
             try {
                 const auth = await ensureCloudAuth();
                 if (!auth) return;
@@ -703,36 +835,24 @@ function activate(context) {
                 );
                 if (confirm !== 'Destroy') return;
                 await requestJSON(cloudUrl, 'DELETE', `/api/v1/apps/${encodeURIComponent(app.slug)}`, auth.token);
+                sidebarProvider.pushState().catch(() => {});
                 vscode.window.showInformationMessage(`Destroyed ${app.appName}.`);
             } catch (e) {
                 await handleCloudCommandError('Destroy', e);
             }
         }),
 
-        vscode.commands.registerCommand('idlistack.init', () => runLocalCliCommand('init')),
-        vscode.commands.registerCommand('idlistack.terminal', () => runLocalCliCommand('--help')),
-
         vscode.commands.registerCommand('idlistack.menu', async () => {
-            const { mode, cloudUrl } = getConfig();
-            if (mode === 'local') {
-                const pick = await vscode.window.showQuickPick([
-                    { label: '$(cloud-upload) Deploy App (Local CLI)', cmd: 'idlistack.up' },
-                    { label: '$(search) Inspect Stack', cmd: 'idlistack.inspect' },
-                    { label: '$(server-environment) Check Status', cmd: 'idlistack.status' },
-                    { label: '$(output) View Logs', cmd: 'idlistack.logs' },
-                    { label: '$(trash) Destroy Deployment', cmd: 'idlistack.down' }
-                ], { placeHolder: 'IdliStack Local CLI Mode' });
-                if (pick) vscode.commands.executeCommand(pick.cmd);
-                return;
-            }
+            const { cloudUrl, portalUrl } = getConfig();
             const auth = await getCloudAuth();
             const pick = await vscode.window.showQuickPick([
-                { label: '$(cloud-upload) Deploy Workspace to Cloud', description: 'Build & deploy with public URL', cmd: 'idlistack.up' },
+                { label: '$(layout-sidebar-left) Open Cloud Deploy Widget (Sidebar)', description: 'Interactive Yes/Deploy panel & apps view', cmd: 'idlistack.openPanel' },
+                { label: '$(cloud-upload) Deploy Workspace to Cloud', description: 'Inspect, confirm Yes & deploy with public URL', cmd: 'idlistack.up' },
                 { label: '$(search) Inspect Stack & Build Plan', description: 'Preview detected runtime & port', cmd: 'idlistack.inspect' },
                 { label: '$(server-environment) Check Deployments & URLs', description: 'View live pod status & open app', cmd: 'idlistack.status' },
                 { label: '$(output) Stream Live Logs', description: 'Tail container output from K3s', cmd: 'idlistack.logs' },
                 { label: '$(symbol-variable) Environment Variables', description: 'Manage app secrets & restart', cmd: 'idlistack.env' },
-                { label: '$(dashboard) Open Cloud Web Portal', description: cloudUrl, cmd: 'idlistack.admin' },
+                { label: '$(dashboard) Open Cloud Web Portal', description: portalUrl, cmd: 'idlistack.admin' },
                 { label: '$(trash) Destroy Deployment', description: 'Delete cloud namespace & release', cmd: 'idlistack.down' },
                 auth
                     ? { label: '$(sign-out) Sign Out', description: auth.email, cmd: 'idlistack.logout' }
