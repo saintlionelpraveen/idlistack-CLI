@@ -18,6 +18,11 @@ type cachedKubeconfig struct {
 	expiresAt time.Time
 }
 
+type cachedVerify struct {
+	user      *User
+	expiresAt time.Time
+}
+
 // FrappeM2MClient authenticates SaaS control-plane actions with Frappe and
 // obtains short-lived, tenant-scoped Teleport Proxy kubeconfigs strictly M2M.
 type FrappeM2MClient struct {
@@ -28,6 +33,10 @@ type FrappeM2MClient struct {
 
 	cacheMu sync.Mutex
 	cache   map[string]cachedKubeconfig
+
+	verifyMu      sync.Mutex
+	verifyLocks   map[string]*sync.Mutex
+	verifyCache   map[string]cachedVerify
 }
 
 // NewFrappeM2MClient constructs an M2M client targeting Frappe.
@@ -36,15 +45,48 @@ func NewFrappeM2MClient(baseURL, siteHost, m2mSecret string) *FrappeM2MClient {
 		siteHost = "fellowship"
 	}
 	return &FrappeM2MClient{
-		baseURL:   strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		siteHost:  strings.TrimSpace(siteHost),
-		m2mSecret: strings.TrimSpace(m2mSecret),
-		httpCli:   &http.Client{Timeout: 30 * time.Second},
-		cache:     make(map[string]cachedKubeconfig),
+		baseURL:     strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		siteHost:    strings.TrimSpace(siteHost),
+		m2mSecret:   strings.TrimSpace(m2mSecret),
+		httpCli:     &http.Client{Timeout: 30 * time.Second},
+		cache:       make(map[string]cachedKubeconfig),
+		verifyLocks: make(map[string]*sync.Mutex),
+		verifyCache: make(map[string]cachedVerify),
 	}
 }
 
+func isTransientDeadlockErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "querydeadlockerror") || strings.Contains(low, "deadlock found")
+}
+
 func (c *FrappeM2MClient) call(ctx context.Context, method string, payload interface{}, dest interface{}) error {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			backoff := time.Duration(50*(attempt+1)) * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(backoff):
+			}
+		}
+		err := c.callOnce(ctx, method, payload, dest)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !isTransientDeadlockErr(err) {
+			return err
+		}
+	}
+	return lastErr
+}
+
+func (c *FrappeM2MClient) callOnce(ctx context.Context, method string, payload interface{}, dest interface{}) error {
 	rawBody, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -145,8 +187,35 @@ func (c *FrappeM2MClient) Login(ctx context.Context, email, password string) (*F
 	return &res, err
 }
 
+func (c *FrappeM2MClient) tokenLock(token string) *sync.Mutex {
+	c.verifyMu.Lock()
+	defer c.verifyMu.Unlock()
+	mu, ok := c.verifyLocks[token]
+	if !ok {
+		mu = &sync.Mutex{}
+		c.verifyLocks[token] = mu
+	}
+	return mu
+}
+
 // Verify checks a session token and user enabled state in Frappe via M2M.
+// Concurrent verifications for the same token are serialized with a brief RAM
+// cache so MariaDB session rows do not hit concurrent lock contention.
 func (c *FrappeM2MClient) Verify(ctx context.Context, token string) (*User, error) {
+	mu := c.tokenLock(token)
+	mu.Lock()
+	defer mu.Unlock()
+
+	now := time.Now()
+	c.verifyMu.Lock()
+	if cached, ok := c.verifyCache[token]; ok && now.Before(cached.expiresAt) && cached.user != nil {
+		uCopy := *cached.user
+		uCopy.AllowedNamespaces = append([]string(nil), cached.user.AllowedNamespaces...)
+		c.verifyMu.Unlock()
+		return &uCopy, nil
+	}
+	c.verifyMu.Unlock()
+
 	var res struct {
 		Valid             bool     `json:"valid"`
 		UserID            string   `json:"userId"`
@@ -188,10 +257,24 @@ func (c *FrappeM2MClient) Verify(ctx context.Context, token string) (*User, erro
 		u.ActiveApps = *res.ActiveApps
 		u.HasActiveApps = true
 	}
+
+	uCached := *u
+	uCached.AllowedNamespaces = append([]string(nil), u.AllowedNamespaces...)
+	c.verifyMu.Lock()
+	if len(c.verifyCache) > 256 {
+		for k, v := range c.verifyCache {
+			if now.After(v.expiresAt) {
+				delete(c.verifyCache, k)
+			}
+		}
+	}
+	c.verifyCache[token] = cachedVerify{user: &uCached, expiresAt: now.Add(2 * time.Second)}
+	c.verifyMu.Unlock()
+
 	return u, nil
 }
 
-// EvictCache removes any cached kubeconfig for userID.
+// EvictCache removes any cached kubeconfig and verify state for userID.
 func (c *FrappeM2MClient) EvictCache(userID string) {
 	if c == nil || userID == "" {
 		return
@@ -199,6 +282,14 @@ func (c *FrappeM2MClient) EvictCache(userID string) {
 	c.cacheMu.Lock()
 	delete(c.cache, userID)
 	c.cacheMu.Unlock()
+
+	c.verifyMu.Lock()
+	for k, v := range c.verifyCache {
+		if v.user == nil || v.user.ID == userID {
+			delete(c.verifyCache, k)
+		}
+	}
+	c.verifyMu.Unlock()
 }
 
 // GetTenantKubeconfig fetches (or returns cached in-RAM) short-lived Teleport Proxy

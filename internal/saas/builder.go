@@ -248,6 +248,10 @@ func DetectAndPrepareDockerfile(ctx context.Context, projectDir string, portOver
 		plan.Port = portOverride
 	}
 
+	if plan.Provider == "go" && isNonServerGoCLI(projectDir) {
+		return nil, "", false, fmt.Errorf("detected a Go CLI tool (entrypoint executes CLI commands with no HTTP/TCP server listener), not a web application; open a web app folder or add a Dockerfile specifying the server command")
+	}
+
 	dfContent, resolvedPort := generateDockerfileFromPlan(projectDir, plan)
 	plan.Port = resolvedPort
 	if portOverride > 0 {
@@ -275,6 +279,60 @@ func parseDockerfilePort(content string) int {
 		}
 	}
 	return 0
+}
+
+func isNonServerGoCLI(projectDir string) bool {
+	entries, err := os.ReadDir(projectDir)
+	if err != nil {
+		return false
+	}
+	hasRootGo := false
+	hasServer := false
+	hasDirectCLI := false
+	hasCmdExecute := false
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(projectDir, ent.Name()))
+		if err != nil {
+			continue
+		}
+		src := string(raw)
+		hasRootGo = true
+		for _, tok := range []string{"net/http", "ListenAndServe", "http.Serve(", "net.Listen(", "gin.", "echo.", "fiber.", "chi."} {
+			if strings.Contains(src, tok) {
+				hasServer = true
+			}
+		}
+		for _, tok := range []string{"github.com/spf13/cobra", "github.com/urfave/cli", "cli.NewApp("} {
+			if strings.Contains(src, tok) {
+				hasDirectCLI = true
+			}
+		}
+		if strings.Contains(src, "cmd.Execute(") {
+			hasCmdExecute = true
+		}
+	}
+	if !hasRootGo || hasServer {
+		return false
+	}
+	if hasDirectCLI {
+		return true
+	}
+	if hasCmdExecute {
+		if cmdEntries, err := os.ReadDir(filepath.Join(projectDir, "cmd")); err == nil {
+			for _, ent := range cmdEntries {
+				if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") {
+					continue
+				}
+				if raw, err := os.ReadFile(filepath.Join(projectDir, "cmd", ent.Name())); err == nil && strings.Contains(string(raw), "github.com/spf13/cobra") {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func normalizeMajorMinor(runtime, def string, majorOnly bool) string {

@@ -118,6 +118,10 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not found")
 		return
 	}
+	if s.frappe != nil {
+		http.Redirect(w, r, "/console", http.StatusFound)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(DashboardHTML))
 }

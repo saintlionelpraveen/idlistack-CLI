@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/idlistack/cli/internal/buildplan"
@@ -430,5 +431,93 @@ func TestRegistryNormalizationAndImageRef(t *testing.T) {
 	entry, ok := cfg.Auths["https://index.docker.io/v1/"]
 	if !ok || entry["username"] != "messitebi" || entry["password"] != "pat-xyz" || entry["auth"] == "" {
 		t.Fatalf("unexpected docker config auth entry: %+v", cfg.Auths)
+	}
+}
+
+func TestFrappeM2MDeadlockRetryRedirectAndCLIGuard(t *testing.T) {
+	var mu sync.Mutex
+	verifyCalls := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "idli_cli.api.auth.m2m_verify") {
+			mu.Lock()
+			verifyCalls++
+			cur := verifyCalls
+			mu.Unlock()
+			if cur == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"exc_type":"QueryDeadlockError"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"message": map[string]interface{}{
+					"valid": true, "userId": "u11223344", "email": "alice@example.com", "role": "user",
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	srv, err := NewServer(ServerConfig{
+		DataDir:   t.TempDir(),
+		FrappeURL: ts.URL,
+		M2MSecret: "m2m-secret-xyz",
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	h := srv.Handler()
+
+	// Root "/" redirects to "/console" React app when Frappe M2M is configured
+	rootReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	rootW := httptest.NewRecorder()
+	h.ServeHTTP(rootW, rootReq)
+	if rootW.Code != http.StatusFound || rootW.Header().Get("Location") != "/console" {
+		t.Fatalf("expected 302 redirect to /console, got %d (%s)", rootW.Code, rootW.Header().Get("Location"))
+	}
+
+	// Concurrent /auth/me + /apps calls serialize per token, retry QueryDeadlockError, and succeed
+	var wg sync.WaitGroup
+	errs := make(chan string, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			p := "/api/v1/auth/me"
+			if idx%2 == 1 {
+				p = "/api/v1/apps"
+			}
+			req := httptest.NewRequest(http.MethodGet, p, nil)
+			req.Header.Set("Authorization", "Bearer tok-race")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				errs <- w.Body.String()
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatalf("concurrent request failed after deadlock retry/cache: %s", e)
+	}
+
+	// Non-server Go Cobra CLI repo without Dockerfile must be rejected cleanly
+	cliDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(cliDir, "go.mod"), []byte("module example.com/mycli\n\ngo 1.24\n"), 0644)
+	_ = os.WriteFile(filepath.Join(cliDir, "main.go"), []byte("package main\nfunc main() { _ = cmd.Execute() }\n"), 0644)
+	_ = os.MkdirAll(filepath.Join(cliDir, "cmd"), 0755)
+	_ = os.WriteFile(filepath.Join(cliDir, "cmd", "root.go"), []byte("package cmd\nimport _ \"github.com/spf13/cobra\"\n"), 0644)
+	if !isNonServerGoCLI(cliDir) {
+		t.Fatal("expected Cobra CLI repo to be detected as non-server Go CLI")
+	}
+
+	// Standard Go HTTP server repo must still be allowed
+	webDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(webDir, "main.go"), []byte("package main\nimport \"net/http\"\nfunc main() { _ = http.ListenAndServe(\":8080\", nil) }\n"), 0644)
+	if isNonServerGoCLI(webDir) {
+		t.Fatal("expected net/http Go server not to be flagged as CLI tool")
 	}
 }
