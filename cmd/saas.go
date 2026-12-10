@@ -12,16 +12,18 @@ import (
 )
 
 var (
-	saasListen     string
-	saasDataDir    string
-	saasBuildkit   string
-	saasRegistry   string
-	saasDomain     string
-	saasMaxApps    int
-	saasInvite     string
-	saasFrappeURL  string
-	saasFrappeSite string
-	saasM2MSecret  string
+	saasListen        string
+	saasDataDir       string
+	saasBuildkit      string
+	saasRegistry      string
+	saasRegistryUser  string
+	saasRegistryToken string
+	saasDomain        string
+	saasMaxApps       int
+	saasInvite        string
+	saasFrappeURL     string
+	saasFrappeSite    string
+	saasM2MSecret     string
 )
 
 var saasServeCmd = &cobra.Command{
@@ -35,7 +37,9 @@ func init() {
 	saasServeCmd.Flags().StringVar(&saasListen, "listen", envOrDefault("SAAS_LISTEN", ":8080"), "HTTP listen address")
 	saasServeCmd.Flags().StringVar(&saasDataDir, "data-dir", envOrDefault("SAAS_DATA_DIR", "/data"), "Persistent state directory")
 	saasServeCmd.Flags().StringVar(&saasBuildkit, "buildkit", envOrDefault("SAAS_BUILDKIT_ADDR", "tcp://idlistack-buildkitd:1234"), "BuildKit daemon address")
-	saasServeCmd.Flags().StringVar(&saasRegistry, "registry", envOrDefault("SAAS_REGISTRY", "10.20.20.197:30500"), "In-cluster OCI registry host:port")
+	saasServeCmd.Flags().StringVar(&saasRegistry, "registry", envOrDefault("SAAS_REGISTRY", "10.20.20.197:30500"), "OCI registry host or repository (e.g. docker.io/messitebi/cli)")
+	saasServeCmd.Flags().StringVar(&saasRegistryUser, "registry-user", os.Getenv("SAAS_REGISTRY_USER"), "OCI registry username for push/pull auth")
+	saasServeCmd.Flags().StringVar(&saasRegistryToken, "registry-token", os.Getenv("SAAS_REGISTRY_TOKEN"), "OCI registry password/PAT for push/pull auth")
 	saasServeCmd.Flags().StringVar(&saasDomain, "domain", envOrDefault("SAAS_APPS_DOMAIN", "16-179-218-223.sslip.io"), "Base wildcard domain for deployed apps")
 	saasServeCmd.Flags().IntVar(&saasMaxApps, "max-apps", envIntOrDefault("SAAS_MAX_APPS_PER_USER", 5), "Maximum active apps per user")
 	saasServeCmd.Flags().StringVar(&saasInvite, "invite-code", os.Getenv("SAAS_INVITE_CODE"), "Optional registration invite code")
@@ -66,6 +70,8 @@ func runSaasServe(cmd *cobra.Command, _ []string) error {
 		DataDir:        saasDataDir,
 		BuildkitAddr:   saasBuildkit,
 		RegistryHost:   saasRegistry,
+		RegistryUser:   saasRegistryUser,
+		RegistryToken:  saasRegistryToken,
 		AppsDomain:     saasDomain,
 		MaxAppsPerUser: saasMaxApps,
 		InviteCode:     saasInvite,
@@ -82,7 +88,7 @@ func runSaasServe(cmd *cobra.Command, _ []string) error {
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 15 * time.Second,
 	}
-	fmt.Printf("IdliStack SaaS server listening on %s (domain=%s, registry=%s, buildkit=%s, frappeM2M=%t)\n",
-		saasListen, saasDomain, saasRegistry, saasBuildkit, saasFrappeURL != "" && saasM2MSecret != "")
+	fmt.Printf("IdliStack SaaS server listening on %s (domain=%s, registry=%s, registryAuth=%t, buildkit=%s, frappeM2M=%t)\n",
+		saasListen, saasDomain, saasRegistry, saasRegistryUser != "" && saasRegistryToken != "", saasBuildkit, saasFrappeURL != "" && saasM2MSecret != "")
 	return httpSrv.ListenAndServe()
 }

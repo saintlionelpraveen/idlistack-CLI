@@ -22,6 +22,8 @@ type ServerConfig struct {
 	DataDir        string
 	BuildkitAddr   string
 	RegistryHost   string
+	RegistryUser   string
+	RegistryToken  string
 	AppsDomain     string
 	MaxAppsPerUser int
 	InviteCode     string
@@ -52,11 +54,13 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if strings.TrimSpace(cfg.FrappeURL) != "" && strings.TrimSpace(cfg.M2MSecret) != "" {
 		frappeCli = NewFrappeM2MClient(cfg.FrappeURL, cfg.FrappeSite, cfg.M2MSecret)
 	}
+	k8sMgr := NewK8sManagerWithM2M(cfg.AppsDomain, frappeCli, cfg.MaxAppsPerUser)
+	k8sMgr.SetRegistryAuth(cfg.RegistryUser, cfg.RegistryToken)
 	return &Server{
 		cfg:      cfg,
 		store:    store,
 		frappe:   frappeCli,
-		k8s:      NewK8sManagerWithM2M(cfg.AppsDomain, frappeCli, cfg.MaxAppsPerUser),
+		k8s:      k8sMgr,
 		buildSem: make(chan struct{}, 2),
 	}, nil
 }
@@ -495,11 +499,15 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request, u *User) {
 		return
 	}
 
-	deployTag := fmt.Sprintf("%d", time.Now().Unix())
-	imageRef := fmt.Sprintf("%s/saas-%s-%s:%s", strings.TrimSuffix(s.cfg.RegistryHost, "/"), u.ID, slug, deployTag)
+	deployTag := time.Now().UTC().Format("20060102-150405")
+	imageRef := BuildImageRef(s.cfg.RegistryHost, u, slug, deployTag)
 	emitLog(fmt.Sprintf("Building & pushing OCI image: %s", imageRef))
 
-	if err := BuildAndPushImage(ctx, s.cfg.BuildkitAddr, tmpDir, dfPath, imageRef, emitLog); err != nil {
+	err = BuildAndPushImageWithAuth(ctx, s.cfg.BuildkitAddr, tmpDir, dfPath, imageRef, RegistryAuth{
+		Username: s.cfg.RegistryUser,
+		Password: s.cfg.RegistryToken,
+	}, emitLog)
+	if err != nil {
 		emitErr(err.Error())
 		return
 	}

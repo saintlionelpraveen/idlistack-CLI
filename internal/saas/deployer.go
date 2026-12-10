@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -21,11 +22,13 @@ import (
 
 // K8sManager deploys and manages isolated multi-tenant SaaS workloads in K3s.
 type K8sManager struct {
-	appsDomain string
-	frappe     *FrappeM2MClient
-	maxApps    int
-	nsLocksMu  sync.Mutex
-	nsLocks    map[string]*sync.Mutex
+	appsDomain    string
+	frappe        *FrappeM2MClient
+	maxApps       int
+	registryUser  string
+	registryToken string
+	nsLocksMu     sync.Mutex
+	nsLocks       map[string]*sync.Mutex
 }
 
 // NewK8sManager creates a tenant-isolated K8s deployer.
@@ -44,6 +47,12 @@ func NewK8sManagerWithM2M(appsDomain string, frappe *FrappeM2MClient, maxApps in
 		maxApps:    maxApps,
 		nsLocks:    make(map[string]*sync.Mutex),
 	}
+}
+
+// SetRegistryAuth configures credentials used to create tenant imagePullSecrets for private registries.
+func (m *K8sManager) SetRegistryAuth(user, token string) {
+	m.registryUser = strings.TrimSpace(user)
+	m.registryToken = strings.TrimSpace(token)
 }
 
 func (m *K8sManager) kubectlCmd(ctx context.Context, kcPath string, args ...string) *exec.Cmd {
@@ -545,6 +554,23 @@ stringData:
 			manifests.WriteString(fmt.Sprintf("  %s: %s\n", k, yamlQuote(v)))
 		}
 
+		imagePullSecretsSection := ""
+		if m.registryUser != "" && m.registryToken != "" {
+			if cfgJSON, cfgErr := BuildDockerConfigJSON(RegistryHostFromRef(p.ImageRef), m.registryUser, m.registryToken); cfgErr == nil {
+				manifests.WriteString(fmt.Sprintf(`---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: registry-pull-secret
+  namespace: %s
+type: kubernetes.io/dockerconfigjson
+data:
+  .dockerconfigjson: %s
+`, ns, base64.StdEncoding.EncodeToString(cfgJSON)))
+				imagePullSecretsSection = "\n      imagePullSecrets:\n      - name: registry-pull-secret"
+			}
+		}
+
 		// 4. App Deployment (HA replicas + worker spread) + Service + Traefik Ingress + PDB/HPA
 		manifests.WriteString(fmt.Sprintf(`---
 apiVersion: apps/v1
@@ -566,7 +592,7 @@ spec:
       labels:
         app: %[1]s
     spec:%[4]s
-      automountServiceAccountToken: false
+      automountServiceAccountToken: false%[12]s
       containers:
       - name: app
         image: %[5]s
@@ -642,7 +668,7 @@ spec:
             name: %[1]s
             port:
               number: 80
-`, p.Slug, ns, replicas, spreadYAML, p.ImageRef, port, cpuReq, memReq, cpuLim, memLim, host))
+`, p.Slug, ns, replicas, spreadYAML, p.ImageRef, port, cpuReq, memReq, cpuLim, memLim, host, imagePullSecretsSection))
 
 		if haYAML := k8s.BuildPDBAndHPAYAML(p.Slug, ns, replicas, maxReplicas); haYAML != "" {
 			manifests.WriteString(haYAML)

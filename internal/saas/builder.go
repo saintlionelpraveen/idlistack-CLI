@@ -7,9 +7,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -728,8 +730,181 @@ func generateDockerfileFromPlan(projectDir string, plan *buildplan.Plan) (string
 	return df.String(), port
 }
 
-// BuildAndPushImage builds with remote/in-cluster BuildKit via buildctl and pushes directly to the cluster registry.
+// RegistryAuth holds optional username/password credentials for pushing/pulling OCI images.
+type RegistryAuth struct {
+	Username string
+	Password string
+}
+
+// NormalizeRegistry splits a configured registry value into (registryHost, repoPath).
+// Examples:
+//   - "10.20.20.197:30500"      -> ("10.20.20.197:30500", "")
+//   - "docker.io/messitebi/cli" -> ("docker.io", "messitebi/cli")
+//   - "messitebi/cli"           -> ("docker.io", "messitebi/cli")
+//   - "docker.io/messitebi"     -> ("docker.io", "messitebi")
+func NormalizeRegistry(raw string) (string, string) {
+	clean := strings.Trim(strings.TrimSpace(raw), "/")
+	if clean == "" {
+		return "", ""
+	}
+	parts := strings.Split(clean, "/")
+	first := parts[0]
+	hasDomainOrPort := strings.ContainsAny(first, ".:") || strings.EqualFold(first, "localhost")
+	if !hasDomainOrPort {
+		return "docker.io", clean
+	}
+	if len(parts) == 1 {
+		return first, ""
+	}
+	return first, strings.Join(parts[1:], "/")
+}
+
+// RegistryHostFromRef extracts the registry host portion of a full image reference.
+func RegistryHostFromRef(imageRef string) string {
+	ref := strings.TrimSpace(imageRef)
+	if ref == "" {
+		return ""
+	}
+	first, _, hasSlash := strings.Cut(ref, "/")
+	if !hasSlash {
+		return "docker.io"
+	}
+	if strings.ContainsAny(first, ".:") || strings.EqualFold(first, "localhost") {
+		return first
+	}
+	return "docker.io"
+}
+
+// IsInsecureRegistryHost reports whether host is a local/IP/HTTP registry that needs registry.insecure=true.
+func IsInsecureRegistryHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if parsed, _, err := net.SplitHostPort(h); err == nil {
+		h = parsed
+	}
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".svc.cluster.local") {
+		return true
+	}
+	return net.ParseIP(h) != nil
+}
+
+// IsInsecureRegistryImageRef reports whether imageRef targets an insecure/plain-HTTP registry.
+func IsInsecureRegistryImageRef(imageRef string) bool {
+	return IsInsecureRegistryHost(RegistryHostFromRef(imageRef))
+}
+
+var nonTagCharRe = regexp.MustCompile(`[^a-z0-9._-]+`)
+
+// SanitizeImageTag normalizes a string into a valid OCI image tag (<=128 chars).
+func SanitizeImageTag(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = nonTagCharRe.ReplaceAllString(s, "-")
+	s = multiDashRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, ".-_")
+	if s == "" {
+		s = "latest"
+	}
+	if len(s) > 128 {
+		s = strings.TrimRight(s[:128], ".-_")
+		if s == "" {
+			s = "latest"
+		}
+	}
+	return s
+}
+
+// SanitizeRegistryUser derives a clean DNS/tag-safe username label from a User record.
+func SanitizeRegistryUser(u *User) string {
+	if u == nil {
+		return "user"
+	}
+	raw := strings.TrimSpace(u.Email)
+	if local, _, ok := strings.Cut(raw, "@"); ok && local != "" {
+		raw = local
+	}
+	if raw == "" {
+		raw = u.ID
+	}
+	s := strings.ToLower(raw)
+	s = strings.ReplaceAll(s, "_", "-")
+	s = nonSlugRe.ReplaceAllString(s, "-")
+	s = multiDashRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-")
+	if len(s) > 32 {
+		s = strings.TrimRight(s[:32], "-")
+	}
+	if s == "" {
+		s = SanitizeSlug(u.ID)
+	}
+	if s == "" {
+		return "user"
+	}
+	return s
+}
+
+// BuildImageRef formats the destination OCI image reference for a deployment.
+// When registry points to a single shared repo (e.g. "docker.io/messitebi/cli"),
+// it pushes there with tag "<username>-<slug>-<timestamp>".
+func BuildImageRef(registry string, u *User, slug, timestamp string) string {
+	host, repoPath := NormalizeRegistry(registry)
+	appSlug := SanitizeSlug(slug)
+	userLabel := SanitizeRegistryUser(u)
+	ts := SanitizeImageTag(timestamp)
+
+	if host == "" {
+		return fmt.Sprintf("saas-%s-%s:%s", userLabel, appSlug, ts)
+	}
+	if repoPath == "" {
+		uid := userLabel
+		if u != nil && strings.TrimSpace(u.ID) != "" {
+			uid = strings.TrimSpace(u.ID)
+		}
+		return fmt.Sprintf("%s/saas-%s-%s:%s", host, uid, appSlug, ts)
+	}
+	if strings.Contains(repoPath, "/") {
+		tag := SanitizeImageTag(fmt.Sprintf("%s-%s-%s", userLabel, appSlug, ts))
+		return fmt.Sprintf("%s/%s:%s", host, repoPath, tag)
+	}
+	return fmt.Sprintf("%s/%s/%s-%s:%s", host, repoPath, userLabel, appSlug, ts)
+}
+
+// BuildDockerConfigJSON generates a Docker config.json payload for authenticating buildctl or K8s pulls.
+func BuildDockerConfigJSON(registryHost, username, password string) ([]byte, error) {
+	user := strings.TrimSpace(username)
+	pass := strings.TrimSpace(password)
+	if user == "" || pass == "" {
+		return nil, fmt.Errorf("registry username and password/token are required")
+	}
+	host, _ := NormalizeRegistry(registryHost)
+	authKey := host
+	switch strings.ToLower(host) {
+	case "", "docker.io", "index.docker.io", "registry-1.docker.io":
+		authKey = "https://index.docker.io/v1/"
+	}
+	encoded := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+	payload := map[string]interface{}{
+		"auths": map[string]interface{}{
+			authKey: map[string]string{
+				"username": user,
+				"password": pass,
+				"auth":     encoded,
+			},
+		},
+	}
+	return json.Marshal(payload)
+}
+
+// BuildAndPushImage builds with remote/in-cluster BuildKit via buildctl and pushes directly to the configured registry.
 func BuildAndPushImage(ctx context.Context, buildkitAddr, projectDir, dockerfilePath, imageRef string, logFn func(string)) error {
+	return BuildAndPushImageWithAuth(ctx, buildkitAddr, projectDir, dockerfilePath, imageRef, RegistryAuth{}, logFn)
+}
+
+// BuildAndPushImageWithAuth builds with BuildKit via buildctl and pushes with optional registry credentials.
+func BuildAndPushImageWithAuth(ctx context.Context, buildkitAddr, projectDir, dockerfilePath, imageRef string, auth RegistryAuth, logFn func(string)) error {
+	outputOpt := fmt.Sprintf("type=image,name=%s,push=true", imageRef)
+	if IsInsecureRegistryImageRef(imageRef) {
+		outputOpt += ",registry.insecure=true"
+	}
+
 	args := []string{
 		"--addr", buildkitAddr,
 		"build",
@@ -737,11 +912,33 @@ func BuildAndPushImage(ctx context.Context, buildkitAddr, projectDir, dockerfile
 		"--local", "context=" + projectDir,
 		"--local", "dockerfile=" + filepath.Dir(dockerfilePath),
 		"--opt", "filename=" + filepath.Base(dockerfilePath),
-		"--output", fmt.Sprintf("type=image,name=%s,push=true,registry.insecure=true", imageRef),
+		"--output", outputOpt,
 		"--progress=plain",
 	}
 
 	cmd := exec.CommandContext(ctx, "buildctl", args...)
+	if strings.TrimSpace(auth.Username) != "" && strings.TrimSpace(auth.Password) != "" {
+		cfgJSON, err := BuildDockerConfigJSON(RegistryHostFromRef(imageRef), auth.Username, auth.Password)
+		if err != nil {
+			return err
+		}
+		cfgDir, err := os.MkdirTemp("", "idli-docker-cfg-*")
+		if err != nil {
+			return fmt.Errorf("create temp docker config dir: %w", err)
+		}
+		defer os.RemoveAll(cfgDir)
+		_ = os.Chmod(cfgDir, 0700)
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), cfgJSON, 0600); err != nil {
+			return fmt.Errorf("write temp docker config.json: %w", err)
+		}
+		var env []string
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(kv, "DOCKER_CONFIG=") {
+				env = append(env, kv)
+			}
+		}
+		cmd.Env = append(env, "DOCKER_CONFIG="+cfgDir)
+	}
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw
 	cmd.Stderr = pw

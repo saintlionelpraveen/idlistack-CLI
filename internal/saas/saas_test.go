@@ -384,3 +384,51 @@ func TestDynamicQuotaEnforcementAndM2MPrune(t *testing.T) {
 		t.Fatalf("expected 0 apps after user prune, got %d", got)
 	}
 }
+
+func TestRegistryNormalizationAndImageRef(t *testing.T) {
+	u := &User{ID: "u11223344", Email: "Alice.Dev@example.com"}
+
+	// 1. Docker Hub shared repo with explicit docker.io prefix
+	h1, r1 := NormalizeRegistry("docker.io/messitebi/cli")
+	if h1 != "docker.io" || r1 != "messitebi/cli" {
+		t.Fatalf("unexpected normalize for docker.io/messitebi/cli: host=%s repo=%s", h1, r1)
+	}
+	ref1 := BuildImageRef("docker.io/messitebi/cli", u, "My_App", "20261209-141500")
+	if ref1 != "docker.io/messitebi/cli:alice-dev-my-app-20261209-141500" {
+		t.Fatalf("unexpected Docker Hub shared repo ref: %s", ref1)
+	}
+	if IsInsecureRegistryImageRef(ref1) {
+		t.Fatalf("expected Docker Hub ref %s to use HTTPS (not insecure)", ref1)
+	}
+
+	// 2. Docker Hub shorthand without docker.io prefix
+	ref2 := BuildImageRef("messitebi/cli", u, "demo", "20261209-141500")
+	if ref2 != "docker.io/messitebi/cli:alice-dev-demo-20261209-141500" {
+		t.Fatalf("unexpected shorthand ref: %s", ref2)
+	}
+
+	// 3. In-cluster IP registry remains backward-compatible and marked insecure
+	ref3 := BuildImageRef("10.20.20.197:30500", u, "demo", "1765260000")
+	if ref3 != "10.20.20.197:30500/saas-u11223344-demo:1765260000" {
+		t.Fatalf("unexpected local registry ref: %s", ref3)
+	}
+	if !IsInsecureRegistryImageRef(ref3) {
+		t.Fatalf("expected IP registry ref %s to be marked insecure", ref3)
+	}
+
+	// 4. Docker config.json generation for Docker Hub auth
+	cfgBytes, err := BuildDockerConfigJSON("docker.io", "messitebi", "pat-xyz")
+	if err != nil {
+		t.Fatalf("BuildDockerConfigJSON: %v", err)
+	}
+	var cfg struct {
+		Auths map[string]map[string]string `json:"auths"`
+	}
+	if err := json.Unmarshal(cfgBytes, &cfg); err != nil {
+		t.Fatalf("unmarshal docker config: %v", err)
+	}
+	entry, ok := cfg.Auths["https://index.docker.io/v1/"]
+	if !ok || entry["username"] != "messitebi" || entry["password"] != "pat-xyz" || entry["auth"] == "" {
+		t.Fatalf("unexpected docker config auth entry: %+v", cfg.Auths)
+	}
+}
