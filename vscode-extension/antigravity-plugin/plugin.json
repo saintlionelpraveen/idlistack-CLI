@@ -1,7 +1,7 @@
 {
   "name": "idlistack",
   "displayName": "IdliStack Cloud",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "description": "Zero-config cloud deployments from Antigravity IDE onto IdliStack Cloud (Frappe + Teleport M2M, BuildKit to Docker Hub, HA K3s).",
   "logo": "assets/logo.png",
   "author": "IdliStack",

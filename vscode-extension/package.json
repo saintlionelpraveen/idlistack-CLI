@@ -2,7 +2,7 @@
   "name": "idlistack-vscode",
   "displayName": "IdliStack Cloud",
   "description": "Zero-config one-click HA cloud deployments from VS Code & Antigravity IDE with Sidebar Deploy Widget and interactive Yes/Deploy prompts.",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "publisher": "idlistack",
   "license": "MIT",
   "engines": {

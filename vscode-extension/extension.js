@@ -329,7 +329,7 @@ function installAntigravityPlugin(context, output) {
         if (!fs.existsSync(srcDir)) return;
 
         const destDir = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'idlistack');
-        const extVersion = String((context.extension && context.extension.packageJSON && context.extension.packageJSON.version) || '2.5.0');
+        const extVersion = String((context.extension && context.extension.packageJSON && context.extension.packageJSON.version) || '2.6.0');
         const markerPath = path.join(destDir, '.extension-version');
         const skillPath = path.join(destDir, 'skills', 'idlistack-deploy', 'SKILL.md');
 

@@ -83,23 +83,22 @@ class CloudSidebarProvider {
 
         if (auth && auth.token) {
             try {
-                const [health, me, appsRes] = await Promise.all([
-                    healthPromise,
-                    requestJSON(cloudUrl, 'GET', '/api/v1/auth/me', auth.token),
-                    requestJSON(cloudUrl, 'GET', '/api/v1/apps', auth.token).catch(() => ({ apps: [] }))
-                ]);
-                state.authMode = health.authMode || '';
-                state.registry = health.registry || '';
+                const me = await requestJSON(cloudUrl, 'GET', '/api/v1/auth/me', auth.token);
                 state.authenticated = true;
                 state.email = me.email || auth.email || '';
                 state.userId = me.userId || '';
-                state.activeApps = me.activeApps ?? (appsRes.apps ? appsRes.apps.length : 0);
+                state.activeApps = me.activeApps ?? 0;
                 state.maxApps = me.maxApps ?? 5;
+
+                const appsRes = await requestJSON(cloudUrl, 'GET', '/api/v1/apps', auth.token).catch((appsErr) => {
+                    state.authNotice = appsErr && appsErr.message ? `Could not refresh apps: ${appsErr.message}` : '';
+                    return { apps: [] };
+                });
                 state.apps = appsRes.apps || [];
+                if (me.activeApps === undefined) {
+                    state.activeApps = state.apps.length;
+                }
             } catch (err) {
-                const health = await healthPromise;
-                state.authMode = health.authMode || '';
-                state.registry = health.registry || '';
                 if (isAuthFailure(err)) {
                     await clearCloudAuth();
                     state.authNotice = 'Session expired. Please sign in again.';
@@ -107,11 +106,10 @@ class CloudSidebarProvider {
                     state.authNotice = err && err.message ? err.message : String(err);
                 }
             }
-        } else {
-            const health = await healthPromise;
-            state.authMode = health.authMode || '';
-            state.registry = health.registry || '';
         }
+        const health = await healthPromise;
+        state.authMode = health.authMode || '';
+        state.registry = health.registry || '';
 
         this.post(state);
     }
@@ -765,7 +763,7 @@ class CloudSidebarProvider {
         if (msg.type === 'state') {
           currentState = msg;
           $('inlineErr').classList.add('hidden');
-          $('cloudHost').textContent = (msg.cloudUrl || '').replace(/^https?:\\/\\//, '');
+          $('cloudHost').textContent = (msg.portalUrl || msg.cloudUrl || '').replace(/^https?:\\/\\//, '');
 
           if (msg.authNotice) {
             $('authNoticeCard').textContent = msg.authNotice;
