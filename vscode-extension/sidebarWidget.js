@@ -2,6 +2,66 @@ const crypto = require('crypto');
 const path = require('path');
 const vscode = require('vscode');
 
+const DEPLOY_STAGES = [
+    { step: 1, label: 'Packing workspace...' },
+    { step: 2, label: 'Inspecting project...' },
+    { step: 3, label: 'Building container image...' },
+    { step: 4, label: 'Pushing image to registry...' },
+    { step: 5, label: 'Deploying to cluster...' },
+    { step: 6, label: 'Deployed!' }
+];
+
+function mapDeployStage(rawLine, currentStep = 0) {
+    const text = String(rawLine || '').toLowerCase();
+    let candidate = null;
+
+    if (
+        text.includes('deploying to k3s') ||
+        text.includes('authenticating with frappe') ||
+        text.includes('namespace cleanup') ||
+        text.includes('scheduling ') ||
+        text.includes('applying kubernetes') ||
+        text.includes('container startup') ||
+        text.includes('readiness checks')
+    ) {
+        candidate = DEPLOY_STAGES[4];
+    } else if (
+        text.includes('pushing layers') ||
+        text.includes('pushing manifest') ||
+        text.includes('exporting layers') ||
+        text.includes('exporting manifest') ||
+        text.includes('writing image') ||
+        text.includes('oci image built & pushed')
+    ) {
+        candidate = DEPLOY_STAGES[3];
+    } else if (
+        text.includes('building & pushing') ||
+        text.includes('building ') ||
+        text.includes('buildctl') ||
+        text.includes('load build definition') ||
+        text.includes('exporting to image') ||
+        /^#\d+\s/.test(text.trim())
+    ) {
+        candidate = DEPLOY_STAGES[2];
+    } else if (
+        text.includes('uploading to cloud') ||
+        text.includes('workspace extracted') ||
+        text.includes('detecting stack') ||
+        text.includes('detected stack') ||
+        text.includes('builder slot')
+    ) {
+        candidate = DEPLOY_STAGES[1];
+    } else if (text.includes('packed ')) {
+        candidate = DEPLOY_STAGES[0];
+    }
+
+    if (candidate && candidate.step > currentStep) {
+        return candidate;
+    }
+    const idx = Math.max(0, Math.min(DEPLOY_STAGES.length - 1, (currentStep || 1) - 1));
+    return DEPLOY_STAGES[idx];
+}
+
 class CloudSidebarProvider {
     constructor(ctx) {
         this.ctx = ctx;
@@ -146,28 +206,27 @@ class CloudSidebarProvider {
                     this.post({ type: 'authError', message: 'Email and password are required.' });
                     return;
                 }
+                if (msg.type === 'register') {
+                    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+                        this.post({ type: 'authError', message: 'Please enter a valid email address.' });
+                        return;
+                    }
+                    if (password.length < 6) {
+                        this.post({ type: 'authError', message: 'Password must be at least 6 characters.' });
+                        return;
+                    }
+                }
                 const endpoint = msg.type === 'register' ? '/api/v1/auth/register' : '/api/v1/auth/login';
                 const payload = msg.type === 'register' ? { email, password, fullName } : { email, password };
                 try {
                     const res = await requestJSON(cloudUrl, 'POST', endpoint, null, payload);
-                    await saveCloudAuth(res.token, res.email || email);
-                    this.post({ type: 'authSuccess', email: res.email || email });
-                    await this.pushState();
-                } catch (err) {
-                    this.post({ type: 'authError', message: err && err.message ? err.message : String(err) });
-                }
-                return;
-            }
-            case 'saveToken': {
-                const tok = String(msg.token || '').trim();
-                if (!tok) {
-                    this.post({ type: 'authError', message: 'Paste an API token first.' });
-                    return;
-                }
-                try {
-                    const me = await requestJSON(cloudUrl, 'GET', '/api/v1/auth/me', tok);
-                    await saveCloudAuth(tok, me.email || '');
-                    this.post({ type: 'authSuccess', email: me.email || '' });
+                    if (!res || !res.token) {
+                        this.post({ type: 'authError', message: 'Server did not return a session token. Please try signing in.' });
+                        return;
+                    }
+                    const signedEmail = res.email || email;
+                    await saveCloudAuth(res.token, signedEmail, { pushSidebar: false });
+                    this.post({ type: 'authSuccess', email: signedEmail });
                     await this.pushState();
                 } catch (err) {
                     this.post({ type: 'authError', message: err && err.message ? err.message : String(err) });
@@ -194,7 +253,7 @@ class CloudSidebarProvider {
                     this.post({ type: 'error', message: 'Open a project folder first.' });
                     return;
                 }
-                this.post({ type: 'busy', action: 'inspect', message: 'Packing & inspecting workspace...' });
+                this.post({ type: 'busy', action: 'inspect', message: 'Inspecting project...', stage: 'Packing & inspecting workspace...' });
                 const { archive, fileCount } = packWorkspaceTarGz(root);
                 const portNum = Number(msg.port || 0);
                 const inspectPath = portNum > 0 ? `/api/v1/inspect?port=${encodeURIComponent(String(portNum))}` : '/api/v1/inspect';
@@ -232,29 +291,25 @@ class CloudSidebarProvider {
                 const portQs = portNum > 0 ? `&port=${encodeURIComponent(String(portNum))}` : '';
                 const endpoint = `/api/v1/deploy?name=${encodeURIComponent(appName)}${portQs}`;
 
-                this.post({ type: 'deployStart', appName });
-                output.clear();
-                output.show(true);
-                output.appendLine(`=== IdliStack Cloud Deploy (Sidebar): ${appName} ===`);
-                output.appendLine(`Target Cloud: ${cloudUrl}`);
+                let stageStep = 1;
+                this.post({ type: 'deployStart', appName, stage: DEPLOY_STAGES[0].label, step: stageStep });
 
                 try {
-                    const { archive, fileCount } = packWorkspaceTarGz(root);
-                    const prepLine = `Packed ${fileCount} files (${(archive.length / 1024).toFixed(1)} KB). Uploading to cloud...`;
-                    output.appendLine(prepLine);
-                    this.post({ type: 'deployLog', text: prepLine });
+                    const { archive } = packWorkspaceTarGz(root);
+                    stageStep = 2;
+                    this.post({ type: 'deployStage', stage: DEPLOY_STAGES[1].label, step: stageStep });
 
                     const result = await streamDeploySSE(cloudUrl, endpoint, auth.token, archive, (ev) => {
                         if (ev.type === 'log' && ev.text) {
-                            output.appendLine(ev.text);
-                            this.post({ type: 'deployLog', text: ev.text });
+                            const next = mapDeployStage(ev.text, stageStep);
+                            if (next.step > stageStep) {
+                                stageStep = next.step;
+                                this.post({ type: 'deployStage', stage: next.label, step: stageStep });
+                            }
                         }
                     }, ac.signal);
 
-                    output.appendLine(`\nDEPLOYED: ${result.url}`);
-                    if (result.app && result.app.image) {
-                        output.appendLine(`OCI Image: ${result.app.image}`);
-                    }
+                    this.post({ type: 'deployStage', stage: DEPLOY_STAGES[5].label, step: 6 });
                     this.post({
                         type: 'deployDone',
                         url: result.url,
@@ -263,8 +318,12 @@ class CloudSidebarProvider {
                     await this.pushState();
                 } catch (err) {
                     const errMsg = err && err.message ? err.message : String(err);
-                    output.appendLine(`\n[Deploy ERROR] ${errMsg}`);
-                    this.post({ type: 'deployError', message: errMsg });
+                    if (ac.signal.aborted) {
+                        this.post({ type: 'deployCancelled', message: 'Deployment cancelled.' });
+                    } else {
+                        output.appendLine(`\n[Deploy ERROR] ${errMsg}`);
+                        this.post({ type: 'deployError', message: errMsg });
+                    }
                 } finally {
                     if (this.deployAbort === ac) {
                         this.deployAbort = null;
@@ -341,6 +400,17 @@ class CloudSidebarProvider {
     .stack { display: flex; flex-direction: column; gap: 10px; }
     .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .between { justify-content: space-between; }
+    .mt-4 { margin-top: 4px; }
+    .mt-10 { margin-top: 10px; }
+    .mb-6 { margin-bottom: 6px; }
+    .mb-8 { margin-bottom: 8px; }
+    .my-4 { margin: 4px 0; }
+    .my-confirm { margin: 6px 0 8px 0; font-weight: 500; }
+    .app-meta { margin: 2px 0 6px 0; }
+    .w-full { width: 100%; }
+    .flex-1 { flex: 1; }
+    .flex-2 { flex: 2; }
+    .err-text { color: var(--vscode-testing-iconFailed, #f87171); margin-bottom: 6px; min-height: 14px; }
     .card {
       border: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.28));
       border-radius: 6px;
@@ -414,17 +484,48 @@ class CloudSidebarProvider {
     .tab { flex: 1; padding: 4px 6px; font-size: 11px; text-align: center; }
     .tab.active { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
     .kv { display: grid; grid-template-columns: 72px 1fr; gap: 3px 6px; font-size: 11px; margin: 6px 0; }
-    .logs {
-      max-height: 150px;
-      overflow-y: auto;
-      padding: 6px;
-      border-radius: 4px;
-      background: var(--vscode-terminal-background, rgba(0,0,0,0.25));
-      font-family: var(--vscode-editor-font-family, monospace);
-      font-size: 10.5px;
-      white-space: pre-wrap;
-      word-break: break-word;
-      margin-top: 6px;
+    .gear-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .gear-cluster {
+      position: relative;
+      width: 38px;
+      height: 32px;
+      flex-shrink: 0;
+    }
+    .gear-lg {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 26px;
+      height: 26px;
+      color: var(--vscode-focusBorder, #007acc);
+      animation: spinCw 2.6s linear infinite;
+      transform-origin: center center;
+    }
+    .gear-sm {
+      position: absolute;
+      right: 0;
+      bottom: 0;
+      width: 17px;
+      height: 17px;
+      color: var(--vscode-descriptionForeground, #888);
+      animation: spinCcw 1.8s linear infinite;
+      transform-origin: center center;
+    }
+    .gear-info {
+      flex: 1;
+      min-width: 0;
+    }
+    @keyframes spinCw {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+    @keyframes spinCcw {
+      from { transform: rotate(360deg); }
+      to { transform: rotate(0deg); }
     }
     .app-item {
       border-top: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.2));
@@ -443,7 +544,7 @@ class CloudSidebarProvider {
         <div id="cloudHost" class="muted">Connecting...</div>
       </div>
       <div class="row">
-        <button id="btnPortal" class="sec sm" type="button" title="Open IdliStack Console (/console)">Portal</button>
+        <button id="btnPortal" class="sec sm" type="button" title="Open IdliStack Console Login (/console?login=1)">Portal</button>
         <button id="btnRefresh" class="sec sm" type="button">Refresh</button>
       </div>
     </div>
@@ -456,7 +557,6 @@ class CloudSidebarProvider {
       <div class="tabs">
         <button id="tabLogin" class="sec tab active" type="button">Sign In</button>
         <button id="tabRegister" class="sec tab" type="button">Create Account</button>
-        <button id="tabToken" class="sec tab" type="button">API Token</button>
       </div>
       <div id="fieldNameWrap" class="hidden">
         <label for="inName">Full Name (optional)</label>
@@ -468,12 +568,8 @@ class CloudSidebarProvider {
         <label for="inPassword">Password</label>
         <input id="inPassword" type="password" placeholder="Minimum 6 characters" />
       </div>
-      <div id="fieldTokenWrap" class="hidden">
-        <label for="inToken">Cloud API Token</label>
-        <input id="inToken" type="password" placeholder="Paste bearer token" />
-      </div>
-      <div id="authErr" class="muted" style="color: var(--vscode-testing-iconFailed, #f87171); margin-bottom: 6px;"></div>
-      <button id="btnAuthSubmit" type="button" style="width: 100%;">Sign In to Cloud</button>
+      <div id="authErr" class="muted err-text"></div>
+      <button id="btnAuthSubmit" type="button" class="w-full">Sign In to Cloud</button>
     </div>
 
     <!-- Connected Account Summary -->
@@ -489,7 +585,7 @@ class CloudSidebarProvider {
 
     <!-- Interactive Inspect & "Yes, Deploy" Widget -->
     <div id="deployCard" class="card hidden">
-      <div class="row between" style="margin-bottom: 6px;">
+      <div class="row between mb-6">
         <div class="title">Deploy Workspace</div>
         <span id="tierBadge" class="badge hidden"></span>
       </div>
@@ -500,36 +596,57 @@ class CloudSidebarProvider {
         <label for="inPort">Port override (optional — auto-detected)</label>
         <input id="inPort" type="number" min="1" max="65535" placeholder="Auto" />
         <div class="row">
-          <button id="btnInspect" class="sec" type="button" style="flex: 1;">Inspect</button>
-          <button id="btnPrepareDeploy" type="button" style="flex: 2;">Deploy Workspace</button>
+          <button id="btnInspect" class="sec flex-1" type="button">Inspect</button>
+          <button id="btnPrepareDeploy" type="button" class="flex-2">Deploy Workspace</button>
         </div>
       </div>
 
       <!-- Inline "Yes, Deploy" Confirmation Widget -->
-      <div id="confirmBox" class="card card-accent hidden" style="margin-top: 10px;">
+      <div id="confirmBox" class="card card-accent mt-10 hidden">
         <div class="title">Confirm Cloud Deployment</div>
         <div id="planKv" class="kv"></div>
-        <div id="confirmQuestion" style="margin: 6px 0 8px 0; font-weight: 500;"></div>
+        <div id="confirmQuestion" class="my-confirm"></div>
         <div class="row">
-          <button id="btnYesDeploy" type="button" style="flex: 2;">Yes, Deploy Now</button>
-          <button id="btnCancelConfirm" class="sec" type="button" style="flex: 1;">Cancel</button>
+          <button id="btnYesDeploy" type="button" class="flex-2">Yes, Deploy Now</button>
+          <button id="btnCancelConfirm" class="sec flex-1" type="button">Cancel</button>
         </div>
       </div>
 
-      <!-- Progress & SSE Output -->
-      <div id="progressBox" class="hidden" style="margin-top: 10px;">
-        <div class="row between">
-          <span id="progressLabel" class="title">Deploying...</span>
+      <!-- Rotating Gear Progress Indicator -->
+      <div id="progressBox" class="card card-accent mt-10 hidden">
+        <div class="gear-row">
+          <div class="gear-cluster" aria-hidden="true">
+            <svg class="gear-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3.2" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+            </svg>
+            <svg class="gear-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+            </svg>
+          </div>
+          <div class="gear-info">
+            <div id="progressLabel" class="title">Deploying...</div>
+            <div id="progressStage" class="muted">Packing workspace...</div>
+          </div>
           <button id="btnCancelRun" class="danger sm hidden" type="button">Cancel</button>
         </div>
-        <div id="deployLogs" class="logs"></div>
+      </div>
+
+      <!-- Deploy Error -->
+      <div id="deployErrorBox" class="card card-error mt-10 hidden">
+        <div id="deployErrorTitle" class="title">Deployment Failed</div>
+        <div id="deployErrorMsg" class="muted mt-4"></div>
       </div>
 
       <!-- Deploy Result -->
-      <div id="resultBox" class="card card-success hidden" style="margin-top: 10px;">
-        <div class="title">Live on IdliStack Cloud</div>
-        <div id="resultUrl" class="mono" style="margin: 4px 0;"></div>
-        <div id="resultImg" class="muted mono" style="margin-bottom: 8px;"></div>
+      <div id="resultBox" class="card card-success mt-10 hidden">
+        <div class="row between">
+          <div class="title">Live on IdliStack Cloud</div>
+          <span class="badge badge-ok">Deployed!</span>
+        </div>
+        <div id="resultUrl" class="mono my-4"></div>
+        <div id="resultImg" class="muted mono mb-8"></div>
         <div class="row">
           <button id="btnOpenLive" type="button" class="sm">Open App</button>
           <button id="btnCopyLive" type="button" class="sec sm">Copy URL</button>
@@ -539,7 +656,7 @@ class CloudSidebarProvider {
 
     <!-- Deployments List -->
     <div id="appsCard" class="card hidden">
-      <div class="row between" style="margin-bottom: 6px;">
+      <div class="row between mb-6">
         <div class="title">Your Cloud Apps</div>
         <span id="appsCount" class="badge">0</span>
       </div>
@@ -553,26 +670,69 @@ class CloudSidebarProvider {
       const $ = (id) => document.getElementById(id);
 
       let authMode = 'login';
+      let isAuthPending = false;
       let currentState = null;
       let latestUrl = '';
       let isDeploying = false;
 
+      function setAuthPending(pending) {
+        isAuthPending = pending;
+        $('btnAuthSubmit').disabled = pending;
+        $('tabLogin').disabled = pending;
+        $('tabRegister').disabled = pending;
+        if (pending) {
+          $('btnAuthSubmit').textContent =
+            authMode === 'register' ? 'Creating Account...' : 'Signing In...';
+        } else {
+          $('btnAuthSubmit').textContent =
+            authMode === 'register' ? 'Create Account' : 'Sign In to Cloud';
+        }
+      }
+
       function setAuthTab(mode) {
-        authMode = mode;
-        $('tabLogin').classList.toggle('active', mode === 'login');
-        $('tabRegister').classList.toggle('active', mode === 'register');
-        $('tabToken').classList.toggle('active', mode === 'token');
-        $('fieldNameWrap').classList.toggle('hidden', mode !== 'register');
-        $('fieldCredsWrap').classList.toggle('hidden', mode === 'token');
-        $('fieldTokenWrap').classList.toggle('hidden', mode !== 'token');
+        if (isAuthPending) return;
+        authMode = mode === 'register' ? 'register' : 'login';
+        $('tabLogin').classList.toggle('active', authMode === 'login');
+        $('tabRegister').classList.toggle('active', authMode === 'register');
+        $('fieldNameWrap').classList.toggle('hidden', authMode !== 'register');
         $('btnAuthSubmit').textContent =
-          mode === 'register' ? 'Create Account' : mode === 'token' ? 'Connect with Token' : 'Sign In to Cloud';
+          authMode === 'register' ? 'Create Account' : 'Sign In to Cloud';
         $('authErr').textContent = '';
+      }
+
+      function submitAuth() {
+        if (isAuthPending) return;
+        $('authErr').textContent = '';
+        const email = $('inEmail').value.trim();
+        const password = $('inPassword').value;
+        const fullName = $('inName').value.trim();
+
+        if (!email || !password) {
+          $('authErr').textContent = 'Email and password are required.';
+          return;
+        }
+        if (authMode === 'register') {
+          if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email)) {
+            $('authErr').textContent = 'Please enter a valid email address.';
+            return;
+          }
+          if (password.length < 6) {
+            $('authErr').textContent = 'Password must be at least 6 characters.';
+            return;
+          }
+        }
+
+        setAuthPending(true);
+        vscode.postMessage({
+          type: authMode,
+          email,
+          password,
+          fullName
+        });
       }
 
       $('tabLogin').addEventListener('click', () => setAuthTab('login'));
       $('tabRegister').addEventListener('click', () => setAuthTab('register'));
-      $('tabToken').addEventListener('click', () => setAuthTab('token'));
 
       $('btnPortal').addEventListener('click', () => vscode.postMessage({ type: 'openPortal' }));
       $('btnRefresh').addEventListener('click', () => {
@@ -581,23 +741,20 @@ class CloudSidebarProvider {
       });
       $('btnLogout').addEventListener('click', () => vscode.postMessage({ type: 'logout' }));
 
-      $('btnAuthSubmit').addEventListener('click', () => {
-        $('authErr').textContent = '';
-        if (authMode === 'token') {
-          vscode.postMessage({ type: 'saveToken', token: $('inToken').value });
-        } else {
-          vscode.postMessage({
-            type: authMode,
-            email: $('inEmail').value,
-            password: $('inPassword').value,
-            fullName: $('inName').value
-          });
-        }
-      });
+      $('btnAuthSubmit').addEventListener('click', submitAuth);
+      for (const id of ['inName', 'inEmail', 'inPassword']) {
+        $(id).addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            submitAuth();
+          }
+        });
+      }
 
       $('btnInspect').addEventListener('click', () => {
         $('inlineErr').classList.add('hidden');
         $('confirmBox').classList.add('hidden');
+        $('deployErrorBox').classList.add('hidden');
         vscode.postMessage({
           type: 'inspect',
           appName: $('inAppName').value,
@@ -609,6 +766,7 @@ class CloudSidebarProvider {
       $('btnPrepareDeploy').addEventListener('click', () => {
         $('inlineErr').classList.add('hidden');
         $('resultBox').classList.add('hidden');
+        $('deployErrorBox').classList.add('hidden');
         vscode.postMessage({
           type: 'inspect',
           appName: $('inAppName').value,
@@ -619,6 +777,7 @@ class CloudSidebarProvider {
 
       $('btnYesDeploy').addEventListener('click', () => {
         $('confirmBox').classList.add('hidden');
+        $('deployErrorBox').classList.add('hidden');
         vscode.postMessage({
           type: 'deployConfirmed',
           appName: $('inAppName').value,
@@ -709,8 +868,7 @@ class CloudSidebarProvider {
           item.appendChild(top);
 
           const meta = document.createElement('div');
-          meta.className = 'muted mono';
-          meta.style.margin = '2px 0 6px 0';
+          meta.className = 'muted mono app-meta';
           meta.textContent = (app.url || app.namespace || '');
           item.appendChild(meta);
 
@@ -763,7 +921,7 @@ class CloudSidebarProvider {
         if (msg.type === 'state') {
           currentState = msg;
           $('inlineErr').classList.add('hidden');
-          $('cloudHost').textContent = (msg.portalUrl || msg.cloudUrl || '').replace(/^https?:\\/\\//, '');
+          $('cloudHost').textContent = (msg.cloudUrl || msg.portalUrl || '').replace(/^https?:\\/\\//, '').replace(/\\?.*$/, '');
 
           if (msg.authNotice) {
             $('authNoticeCard').textContent = msg.authNotice;
@@ -790,27 +948,42 @@ class CloudSidebarProvider {
               $('inAppName').value = msg.defaultAppName || 'app';
             }
             renderApps(msg.apps || []);
+          } else {
+            isDeploying = false;
+            latestUrl = '';
+            $('inAppName').value = '';
+            $('confirmBox').classList.add('hidden');
+            $('progressBox').classList.add('hidden');
+            $('resultBox').classList.add('hidden');
+            $('deployErrorBox').classList.add('hidden');
+            $('tierBadge').classList.add('hidden');
           }
           return;
         }
 
         if (msg.type === 'authError') {
+          setAuthPending(false);
           $('authErr').textContent = msg.message || 'Authentication failed';
           return;
         }
 
         if (msg.type === 'authSuccess') {
+          setAuthPending(false);
+          $('inName').value = '';
+          $('inEmail').value = '';
           $('inPassword').value = '';
-          $('inToken').value = '';
           $('authErr').textContent = '';
+          setAuthTab('login');
           return;
         }
 
         if (msg.type === 'busy') {
           $('btnInspect').disabled = true;
           $('btnPrepareDeploy').disabled = true;
-          $('progressLabel').textContent = msg.message || 'Working...';
-          $('deployLogs').textContent = '';
+          $('btnCancelRun').classList.add('hidden');
+          $('deployErrorBox').classList.add('hidden');
+          $('progressLabel').textContent = msg.message || 'Inspecting project...';
+          $('progressStage').textContent = msg.stage || 'Packing & inspecting workspace...';
           $('progressBox').classList.remove('hidden');
           return;
         }
@@ -829,16 +1002,15 @@ class CloudSidebarProvider {
           $('btnPrepareDeploy').disabled = true;
           $('btnCancelRun').classList.remove('hidden');
           $('resultBox').classList.add('hidden');
-          $('progressLabel').textContent = 'Deploying ' + (msg.appName || '') + '...';
-          $('deployLogs').textContent = '';
+          $('deployErrorBox').classList.add('hidden');
+          $('progressLabel').textContent = 'Deploying ' + (msg.appName || 'app');
+          $('progressStage').textContent = msg.stage || 'Packing workspace...';
           $('progressBox').classList.remove('hidden');
           return;
         }
 
-        if (msg.type === 'deployLog') {
-          const box = $('deployLogs');
-          box.textContent += (box.textContent ? '\\n' : '') + (msg.text || '');
-          box.scrollTop = box.scrollHeight;
+        if (msg.type === 'deployStage') {
+          $('progressStage').textContent = msg.stage || 'Deploying...';
           return;
         }
 
@@ -847,11 +1019,24 @@ class CloudSidebarProvider {
           $('btnInspect').disabled = false;
           $('btnPrepareDeploy').disabled = false;
           $('btnCancelRun').classList.add('hidden');
-          $('progressLabel').textContent = 'Deployment Complete';
+          $('progressStage').textContent = 'Deployed!';
+          $('progressBox').classList.add('hidden');
           latestUrl = msg.url || '';
           $('resultUrl').textContent = latestUrl;
           $('resultImg').textContent = msg.app && msg.app.image ? 'OCI: ' + msg.app.image : '';
           $('resultBox').classList.remove('hidden');
+          return;
+        }
+
+        if (msg.type === 'deployCancelled') {
+          isDeploying = false;
+          $('btnInspect').disabled = false;
+          $('btnPrepareDeploy').disabled = false;
+          $('btnCancelRun').classList.add('hidden');
+          $('progressBox').classList.add('hidden');
+          $('deployErrorTitle').textContent = 'Deployment Cancelled';
+          $('deployErrorMsg').textContent = msg.message || 'Deployment cancelled.';
+          $('deployErrorBox').classList.remove('hidden');
           return;
         }
 
@@ -860,13 +1045,15 @@ class CloudSidebarProvider {
           $('btnInspect').disabled = false;
           $('btnPrepareDeploy').disabled = false;
           $('btnCancelRun').classList.add('hidden');
-          $('progressLabel').textContent = 'Deployment Failed';
-          $('deployLogs').textContent += ( $('deployLogs').textContent ? '\\n' : '' ) + 'ERROR: ' + (msg.message || 'Unknown error');
-          $('progressBox').classList.remove('hidden');
+          $('progressBox').classList.add('hidden');
+          $('deployErrorTitle').textContent = 'Deployment Failed';
+          $('deployErrorMsg').textContent = msg.message || 'Unknown error';
+          $('deployErrorBox').classList.remove('hidden');
           return;
         }
 
         if (msg.type === 'error') {
+          setAuthPending(false);
           isDeploying = false;
           $('btnInspect').disabled = false;
           $('btnPrepareDeploy').disabled = false;
@@ -885,4 +1072,4 @@ class CloudSidebarProvider {
     }
 }
 
-module.exports = { CloudSidebarProvider };
+module.exports = { CloudSidebarProvider, mapDeployStage, DEPLOY_STAGES };

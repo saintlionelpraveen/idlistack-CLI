@@ -10,10 +10,9 @@ Zero-configuration high-availability cloud deployments directly from VS Code ont
 - **Managed HA Databases:** Automatically detects and provisions **PostgreSQL** (`Longhorn` replicated storage) and **Redis** when required.
 - **Zero-Trust Frappe + Teleport M2M Auth:** Accounts live in Frappe (`CLI-User Session`, `CLI-Namespace`, `CLI-Audit Log`), and all Kubernetes deployments run strictly via short-lived (`10m`) scoped Teleport Proxy kubeconfigs — end users never touch K3s or Teleport directly.
 - **Docker Hub OCI Image Delivery:** Every build pushes its compiled OCI image via BuildKit directly to the configured Docker Hub registry tagged with `<username>-<app>-<timestamp>`.
-- **Activity Bar Deploy Widget & Confirmation Controls (`v2.6.0`):** Open the **IdliStack Cloud** sidebar panel right inside VS Code or Antigravity IDE to sign in, inspect your stack/tier, confirm with **`Yes, Deploy Now`**, watch streaming build logs, open the Console Portal (`/console`), and manage live apps with one click.
-- **Antigravity IDE Skill Auto-Install:** On startup, the extension automatically installs the `idlistack` Antigravity plugin (`~/.gemini/config/plugins/idlistack/`) so saying `"deploy"` in Antigravity IDE pops interactive login and **`Yes — Deploy`** widgets using the shared session.
+- **Activity Bar Deploy Widget & Confirmation Controls (`v2.7.0`):** Open the **IdliStack Cloud** sidebar panel right inside VS Code or Antigravity IDE to sign in or create an account, inspect your stack/tier, confirm with **`Yes, Deploy Now`**, track deploy progress with the animated loading gear, open the Console Login Portal (`/console?login=1`), and manage live apps with one click.
 - **Public Live URLs:** Every deployment gets an isolated namespace (`saas-<userId>-<slug>`) with dynamic quotas and an instant public URL (`http://<app>-<tenant>.16-179-218-223.sslip.io`).
-- **Live Streaming Logs & Env Vars:** Watch container build/rollout logs, tail runtime logs, manage secrets (`IdliStack: Manage Environment Variables`), and tear down deployments directly inside VS Code or on the web console (`https://16.179.218.223.sslip.io/console`).
+- **Live Runtime Logs & Env Vars:** Tail runtime container logs, manage secrets (`IdliStack: Manage Environment Variables`), and tear down deployments directly inside VS Code or on the web console (`https://16.179.218.223.sslip.io/console?login=1`).
 
 ## Quick Start
 
@@ -26,7 +25,7 @@ Zero-configuration high-availability cloud deployments directly from VS Code ont
 | Setting | Default | Description |
 | :--- | :--- | :--- |
 | `idlistack.cloudUrl` | `https://16.179.218.223.sslip.io` | SaaS Control Plane endpoint |
-| `idlistack.portalUrl` | `https://16.179.218.223.sslip.io/console` | Cloud Web Console URL |
+| `idlistack.portalUrl` | `https://16.179.218.223.sslip.io/console?login=1` | Cloud Web Console Login URL |
 
 ## License
 

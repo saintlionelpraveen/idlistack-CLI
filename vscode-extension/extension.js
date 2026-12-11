@@ -5,7 +5,7 @@ const os = require('os');
 const http = require('http');
 const https = require('https');
 const zlib = require('zlib');
-const { CloudSidebarProvider } = require('./sidebarWidget');
+const { CloudSidebarProvider, mapDeployStage } = require('./sidebarWidget');
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const DEFAULT_IGNORE_DIRS = new Set([
@@ -17,13 +17,13 @@ const DEFAULT_IGNORE_FILES = new Set(['.DS_Store', 'Thumbs.db']);
 
 function getConfig() {
     const cfg = vscode.workspace.getConfiguration('idlistack');
-    const cloudUrl = (cfg.get('cloudUrl') || 'https://16.179.218.223.sslip.io').replace(/\/+$/, '');
-    const defaultPortal = 'https://16.179.218.223.sslip.io/console';
-    const rawPortal = String(cfg.get('portalUrl') || '').trim();
-    const portalUrl = (rawPortal && rawPortal !== defaultPortal
-        ? rawPortal
-        : `${cloudUrl}/console`
-    ).replace(/\/+$/, '');
+    const cloudUrl = String(cfg.get('cloudUrl') || 'https://16.179.218.223.sslip.io').trim().replace(/\/+$/, '');
+    const legacyPortal = 'https://16.179.218.223.sslip.io/console';
+    const currentDefaultPortal = 'https://16.179.218.223.sslip.io/console?login=1';
+    const rawPortal = String(cfg.get('portalUrl') || '').trim().replace(/\/+$/, '');
+    const portalUrl = (!rawPortal || rawPortal === legacyPortal || rawPortal === currentDefaultPortal || rawPortal === `${cloudUrl}/console`)
+        ? `${cloudUrl}/console?login=1`
+        : rawPortal;
     return { cloudUrl, portalUrl };
 }
 
@@ -170,7 +170,9 @@ function requestJSON(baseUrl, method, apiPath, token, bodyObj) {
                 if (res.statusCode >= 200 && res.statusCode < 300) {
                     resolve(parsed);
                 } else {
-                    reject(new Error(parsed.error || raw || `HTTP ${res.statusCode}`));
+                    const err = new Error(parsed.error || raw || `HTTP ${res.statusCode}`);
+                    err.statusCode = res.statusCode;
+                    reject(err);
                 }
             });
         });
@@ -199,7 +201,9 @@ function uploadArchiveJSON(baseUrl, apiPath, token, archiveBuf) {
                 if (res.statusCode >= 200 && res.statusCode < 300) {
                     resolve(parsed);
                 } else {
-                    reject(new Error(parsed.error || raw || `HTTP ${res.statusCode}`));
+                    const err = new Error(parsed.error || raw || `HTTP ${res.statusCode}`);
+                    err.statusCode = res.statusCode;
+                    reject(err);
                 }
             });
         });
@@ -227,12 +231,15 @@ function streamDeploySSE(baseUrl, apiPath, token, archiveBuf, onEvent, abortSign
                     const raw = Buffer.concat(errParts).toString('utf8');
                     let parsed = {};
                     try { parsed = JSON.parse(raw); } catch (_) {}
-                    reject(new Error(parsed.error || raw || `HTTP ${res.statusCode}`));
+                    const err = new Error(parsed.error || raw || `HTTP ${res.statusCode}`);
+                    err.statusCode = res.statusCode;
+                    reject(err);
                 });
                 return;
             }
             let buf = '';
             let doneResult = null;
+            let settled = false;
             res.setEncoding('utf8');
             res.on('data', (chunk) => {
                 buf += chunk;
@@ -240,22 +247,32 @@ function streamDeploySSE(baseUrl, apiPath, token, archiveBuf, onEvent, abortSign
                 while ((idx = buf.indexOf('\n\n')) !== -1) {
                     const frame = buf.slice(0, idx);
                     buf = buf.slice(idx + 2);
-                    for (const line of frame.split('\n')) {
+                    for (const line of frame.split(/\r?\n/)) {
                         if (!line.startsWith('data:')) continue;
                         try {
                             const ev = JSON.parse(line.slice(5).trim());
                             onEvent(ev);
                             if (ev.type === 'done') doneResult = ev;
-                            if (ev.type === 'error') reject(new Error(ev.message || 'Deployment failed'));
+                            if (ev.type === 'error' && !settled) {
+                                settled = true;
+                                reject(new Error(ev.message || 'Deployment failed'));
+                            }
                         } catch (_) {}
                     }
                 }
             });
             res.on('end', () => {
+                if (settled) return;
+                settled = true;
                 if (doneResult) resolve(doneResult);
                 else reject(new Error('Deployment stream ended unexpectedly'));
             });
-            res.on('error', reject);
+            res.on('error', (e) => {
+                if (!settled) {
+                    settled = true;
+                    reject(e);
+                }
+            });
         });
         if (abortSignal) {
             abortSignal.addEventListener('abort', () => req.destroy(new Error('Deployment cancelled')), { once: true });
@@ -307,50 +324,6 @@ function clearSharedCloudAuth() {
     } catch (_) {}
 }
 
-function copyDirRecursive(srcDir, destDir) {
-    fs.mkdirSync(destDir, { recursive: true, mode: 0o755 });
-    for (const ent of fs.readdirSync(srcDir, { withFileTypes: true })) {
-        const srcPath = path.join(srcDir, ent.name);
-        const destPath = path.join(destDir, ent.name);
-        if (ent.isDirectory()) {
-            copyDirRecursive(srcPath, destPath);
-        } else if (ent.isFile()) {
-            fs.copyFileSync(srcPath, destPath);
-            if (ent.name.endsWith('.cjs') || ent.name.endsWith('.mjs') || ent.name.endsWith('.sh')) {
-                try { fs.chmodSync(destPath, 0o755); } catch (_) {}
-            }
-        }
-    }
-}
-
-function installAntigravityPlugin(context, output) {
-    try {
-        const srcDir = path.join(context.extensionPath, 'antigravity-plugin');
-        if (!fs.existsSync(srcDir)) return;
-
-        const destDir = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'idlistack');
-        const extVersion = String((context.extension && context.extension.packageJSON && context.extension.packageJSON.version) || '2.6.0');
-        const markerPath = path.join(destDir, '.extension-version');
-        const skillPath = path.join(destDir, 'skills', 'idlistack-deploy', 'SKILL.md');
-
-        if (fs.existsSync(markerPath) && fs.existsSync(skillPath)) {
-            const current = fs.readFileSync(markerPath, 'utf8').trim();
-            if (current === extVersion) return;
-        }
-
-        fs.rmSync(destDir, { recursive: true, force: true });
-        copyDirRecursive(srcDir, destDir);
-        fs.writeFileSync(markerPath, extVersion + '\n', 'utf8');
-        if (output) {
-            output.appendLine(`[IdliStack] Auto-installed Antigravity IDE plugin (${extVersion}) -> ${destDir}`);
-        }
-    } catch (err) {
-        if (output) {
-            output.appendLine(`[IdliStack] Note: could not auto-install Antigravity plugin: ${err && err.message ? err.message : err}`);
-        }
-    }
-}
-
 /**
  * @param {vscode.ExtensionContext} context
  */
@@ -359,8 +332,6 @@ function activate(context) {
     const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
     statusBar.command = 'idlistack.menu';
     let activeLogAbort = null;
-
-    installAntigravityPlugin(context, output);
 
     async function getCloudAuth() {
         const { cloudUrl } = getConfig();
@@ -381,13 +352,15 @@ function activate(context) {
         return null;
     }
 
-    async function saveCloudAuth(token, email) {
+    async function saveCloudAuth(token, email, opts = {}) {
         const { cloudUrl } = getConfig();
         await context.secrets.store('idlistack.cloudToken', token);
         await context.globalState.update('idlistack.cloudEmail', email);
         writeSharedCloudAuth(token, email, cloudUrl);
         await refreshStatusBar();
-        if (sidebarProvider) sidebarProvider.pushState().catch(() => {});
+        if (opts.pushSidebar !== false && sidebarProvider) {
+            sidebarProvider.pushState().catch(() => {});
+        }
     }
 
     async function clearCloudAuth() {
@@ -399,6 +372,7 @@ function activate(context) {
     }
 
     function isAuthFailure(err) {
+        if (err && err.statusCode === 401) return true;
         const msg = String((err && err.message) || err || '').toLowerCase();
         return msg.includes('token') || msg.includes('session') || msg.includes('expired') || msg.includes('disabled') || msg.includes('unauthorized');
     }
@@ -425,7 +399,7 @@ function activate(context) {
         const auth = await getCloudAuth();
         if (auth && auth.token) {
             statusBar.text = `$(cloud) IdliStack (${auth.email || 'Connected'})`;
-            statusBar.tooltip = `IdliStack Cloud: ${cloudUrl}\nSigned in as: ${auth.email || 'token user'}\nAuth: Frappe + Teleport M2M (Zero Cluster Access)\nClick for deploy menu`;
+            statusBar.tooltip = `IdliStack Cloud: ${cloudUrl}\nSigned in as: ${auth.email || 'Cloud user'}\nAuth: Frappe + Teleport M2M (Zero Cluster Access)\nClick for deploy menu`;
         } else {
             statusBar.text = '$(cloud) IdliStack Cloud (Sign In)';
             statusBar.tooltip = `IdliStack Cloud: ${cloudUrl}\nSign in via Frappe + Teleport M2M\nClick to sign in or create an account`;
@@ -438,7 +412,6 @@ function activate(context) {
         const choice = await vscode.window.showQuickPick([
             { label: '$(person-add) Create Cloud Account', id: 'register', detail: `Register in Frappe Auth via ${cloudUrl}` },
             { label: '$(sign-in) Sign In with Email & Password', id: 'login', detail: `Authenticate with Frappe M2M at ${cloudUrl}` },
-            { label: '$(key) Paste API Token', id: 'token', detail: `Use session token from ${portalUrl}` },
             { label: '$(link-external) Open Cloud Web Portal', id: 'web', detail: portalUrl }
         ], { placeHolder: 'Authenticate with IdliStack Cloud (Frappe + Teleport M2M)' });
         if (!choice) return null;
@@ -446,18 +419,6 @@ function activate(context) {
         if (choice.id === 'web') {
             await vscode.env.openExternal(vscode.Uri.parse(portalUrl));
             return null;
-        }
-        if (choice.id === 'token') {
-            const tok = await vscode.window.showInputBox({
-                prompt: 'Paste your IdliStack Cloud API Token',
-                password: true,
-                ignoreFocusOut: true
-            });
-            if (!tok) return null;
-            const me = await requestJSON(cloudUrl, 'GET', '/api/v1/auth/me', tok.trim());
-            await saveCloudAuth(tok.trim(), me.email);
-            vscode.window.showInformationMessage(`Signed in to IdliStack Cloud as ${me.email}`);
-            return { token: tok.trim(), email: me.email };
         }
 
         let fullName = '';
@@ -473,24 +434,45 @@ function activate(context) {
         const email = await vscode.window.showInputBox({
             prompt: 'Enter your email address',
             placeHolder: 'developer@example.com',
-            ignoreFocusOut: true
+            ignoreFocusOut: true,
+            validateInput: (val) => {
+                const v = String(val || '').trim();
+                if (!v) return 'Email is required';
+                if (choice.id === 'register' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) {
+                    return 'Enter a valid email address';
+                }
+                return null;
+            }
         });
         if (!email) return null;
         const password = await vscode.window.showInputBox({
             prompt: choice.id === 'register' ? 'Create a password (min 6 chars)' : 'Enter your password',
             password: true,
-            ignoreFocusOut: true
+            ignoreFocusOut: true,
+            validateInput: (val) => {
+                const v = String(val || '');
+                if (!v) return 'Password is required';
+                if (choice.id === 'register' && v.length < 6) {
+                    return 'Password must be at least 6 characters';
+                }
+                return null;
+            }
         });
         if (!password) return null;
 
         const endpoint = choice.id === 'register' ? '/api/v1/auth/register' : '/api/v1/auth/login';
+        const trimmedEmail = email.trim();
         const body = choice.id === 'register'
-            ? { email: email.trim(), password, fullName }
-            : { email: email.trim(), password };
+            ? { email: trimmedEmail, password, fullName }
+            : { email: trimmedEmail, password };
         const res = await requestJSON(cloudUrl, 'POST', endpoint, null, body);
-        await saveCloudAuth(res.token, res.email);
-        vscode.window.showInformationMessage(`Welcome to IdliStack Cloud, ${res.email}!`);
-        return { token: res.token, email: res.email };
+        if (!res || !res.token) {
+            throw new Error('Authentication did not return a session token.');
+        }
+        const signedEmail = res.email || trimmedEmail;
+        await saveCloudAuth(res.token, signedEmail);
+        vscode.window.showInformationMessage(`Welcome to IdliStack Cloud, ${signedEmail}!`);
+        return { token: res.token, email: signedEmail };
     }
 
     async function ensureCloudAuth() {
@@ -598,16 +580,17 @@ function activate(context) {
             try {
                 const auth = await ensureCloudAuth();
                 if (!auth) return;
-                output.show(true);
-                output.appendLine(`[inspect] Packing workspace ${root}...`);
-                const { archive, fileCount } = packWorkspaceTarGz(root);
-                output.appendLine(`[inspect] Uploading ${fileCount} files (${(archive.length / 1024).toFixed(1)} KB)...`);
-                const plan = await uploadArchiveJSON(cloudUrl, '/api/v1/inspect', auth.token, archive);
+                const plan = await vscode.window.withProgress({
+                    location: vscode.ProgressLocation.Notification,
+                    title: 'IdliStack: Inspecting project',
+                    cancellable: false
+                }, async (progress) => {
+                    progress.report({ message: 'Packing workspace...' });
+                    const { archive } = packWorkspaceTarGz(root);
+                    progress.report({ message: 'Detecting stack & build plan...' });
+                    return await uploadArchiveJSON(cloudUrl, '/api/v1/inspect', auth.token, archive);
+                });
                 const r = plan.resources || {};
-                output.appendLine(`[inspect] Stack: ${plan.stack} | Runtime: ${plan.runtime || '-'} | Port: ${plan.port} | Start: ${plan.startCmd || '-'}`);
-                if (r.tier) {
-                    output.appendLine(`[inspect] Dynamic Profile: tier=${r.tier} cpu=${r.cpuRequest}/${r.cpu} mem=${r.memoryRequest}/${r.memory} storage=${r.storage || '1Gi'} haReplicas=${r.replicas || 2} (max ${r.maxReplicas || 4})`);
-                }
                 vscode.window.showInformationMessage(`Detected ${plan.stack}${plan.runtime ? ' ' + plan.runtime : ''} (tier: ${r.tier || 'standard'}, port ${plan.port})`);
             } catch (e) {
                 await handleCloudCommandError('Inspect', e);
@@ -631,26 +614,22 @@ function activate(context) {
                 });
                 if (!appName) return;
 
-                output.clear();
-                output.show(true);
-                output.appendLine(`=== IdliStack Cloud Deploy: ${appName} ===`);
-                output.appendLine(`Target Cloud: ${cloudUrl}`);
-
-                const { archive, fileCount } = packWorkspaceTarGz(root);
-                output.appendLine(`Packed ${fileCount} files (${(archive.length / 1024).toFixed(1)} KB). Inspecting build plan...`);
-
-                const [plan, health] = await vscode.window.withProgress({
+                const { archive, plan, health } = await vscode.window.withProgress({
                     location: vscode.ProgressLocation.Notification,
                     title: `IdliStack: Inspecting ${appName}`,
                     cancellable: false
-                }, async () => Promise.all([
-                    uploadArchiveJSON(cloudUrl, '/api/v1/inspect', auth.token, archive),
-                    requestJSON(cloudUrl, 'GET', '/healthz', null).catch(() => ({}))
-                ]));
+                }, async (progress) => {
+                    progress.report({ message: 'Packing workspace...' });
+                    const packed = packWorkspaceTarGz(root);
+                    progress.report({ message: 'Inspecting project...' });
+                    const [inspectPlan, healthData] = await Promise.all([
+                        uploadArchiveJSON(cloudUrl, '/api/v1/inspect', auth.token, packed.archive),
+                        requestJSON(cloudUrl, 'GET', '/healthz', null).catch(() => ({}))
+                    ]);
+                    return { archive: packed.archive, plan: inspectPlan, health: healthData };
+                });
 
                 const r = plan.resources || {};
-                output.appendLine(`[inspect] Stack: ${plan.stack} | Runtime: ${plan.runtime || '-'} | Tier: ${r.tier || 'standard'} | Port: ${plan.port}`);
-
                 const summaryLines = [
                     `Stack: ${plan.stack || 'auto'}${plan.runtime ? ' (' + plan.runtime + ')' : ''}`,
                     `Tier: ${r.tier || 'standard'} (${r.cpu || '-'} CPU, ${r.memory || '-'} RAM)`,
@@ -664,7 +643,6 @@ function activate(context) {
                     'Yes, Deploy'
                 );
                 if (confirmDeploy !== 'Yes, Deploy') {
-                    output.appendLine('Deployment cancelled by user.');
                     return;
                 }
 
@@ -676,29 +654,30 @@ function activate(context) {
                     const ac = new AbortController();
                     cancelToken.onCancellationRequested(() => ac.abort());
 
-                    progress.report({ message: 'Building & deploying on cluster...' });
+                    let stageStep = 2;
+                    progress.report({ message: 'Inspecting project...' });
                     const endpoint = `/api/v1/deploy?name=${encodeURIComponent(appName.trim())}`;
-                    return await streamDeploySSE(cloudUrl, endpoint, auth.token, archive, (ev) => {
-                        if (ev.type === 'log' && ev.text) output.appendLine(ev.text);
+                    const done = await streamDeploySSE(cloudUrl, endpoint, auth.token, archive, (ev) => {
+                        if (ev.type === 'log' && ev.text) {
+                            const next = mapDeployStage(ev.text, stageStep);
+                            if (next.step > stageStep) {
+                                stageStep = next.step;
+                                progress.report({ message: next.label });
+                            }
+                        }
                     }, ac.signal);
+                    progress.report({ message: 'Deployed!' });
+                    return done;
                 });
 
                 sidebarProvider.pushState().catch(() => {});
 
-                output.appendLine(`\nDEPLOYED: ${result.url}`);
-                if (result.app && result.app.image) {
-                    output.appendLine(`OCI Image: ${result.app.image}`);
-                }
                 let replicaBadge = '';
                 try {
                     if (result.app && result.app.slug) {
                         const live = await requestJSON(cloudUrl, 'GET', `/api/v1/apps/${encodeURIComponent(result.app.slug)}`, auth.token);
                         if (live && live.desiredReplicas) {
                             replicaBadge = ` (${live.readyReplicas}/${live.desiredReplicas} ${live.state})`;
-                            output.appendLine(`Status: ${live.state} (${live.readyReplicas}/${live.desiredReplicas} replicas)`);
-                            for (const p of (live.pods || [])) {
-                                output.appendLine(`  • ${p.name} (${p.ready}) -> node ${p.node}`);
-                            }
                         }
                     }
                 } catch (_) {}

@@ -2,7 +2,7 @@
   "name": "idlistack-vscode",
   "displayName": "IdliStack Cloud",
   "description": "Zero-config one-click HA cloud deployments from VS Code & Antigravity IDE with Sidebar Deploy Widget and interactive Yes/Deploy prompts.",
-  "version": "2.6.0",
+  "version": "2.7.0",
   "publisher": "idlistack",
   "license": "MIT",
   "engines": {
@@ -153,8 +153,8 @@
         },
         "idlistack.portalUrl": {
           "type": "string",
-          "default": "https://16.179.218.223.sslip.io/console",
-          "description": "IdliStack Cloud Web Console URL (opens when clicking Portal)"
+          "default": "https://16.179.218.223.sslip.io/console?login=1",
+          "description": "IdliStack Cloud Web Console Login URL (opens when clicking Portal)"
         }
       }
     }
