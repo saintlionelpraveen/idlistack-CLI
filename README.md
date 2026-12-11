@@ -45,7 +45,7 @@ idlistack up
 - **Zero-Install Client Resilience:** Railpack resolves automatically transparently; offline multi-stage Dockerfile generators serve as an automatic fallback.
 - **Automated Databases & Caches:** Auto-provisions PostgreSQL, MariaDB/MySQL (with `init.sql`), and Redis with persistent volumes.
 - **Deterministic Traffic Routing:** Calculates collision-free NodePorts (`30000-32767`) and outputs clickable local URLs (`http://127.0.0.1:<port>`).
-- **Interactive Web Dashboard (`idlistack status`):** Embedded web console featuring live log streaming, real-time CPU/memory metrics, container shell, 1-click database SQL backups, and Helm rollbacks on `http://127.0.0.1:4200`.
+- **Live Terminal Status (`idlistack status`):** Inspect active deployment replicas, pod health, and NodePort URLs directly in your terminal.
 - **Multi-Tenant Admin Console (`idlistack admin`):** Cluster-wide overview of all tenant namespaces, CPU/RAM allocation, and IAM statuses on `http://127.0.0.1:4202`.
 - **VS Code Extension (v1.14.0):** Complete deployment, Frappe login, Teleport scope inspection, and monitoring directly from status bar and context menus.
 
@@ -186,14 +186,6 @@ idlistack logout
 
 ## Interactive Web Dashboards
 
-### Developer Dashboard (`idlistack status`)
-Running `idlistack status` starts an embedded Go HTTP/SSE server on `http://127.0.0.1:4200` with:
-- **Live Metrics:** Real-time container CPU & Memory graphs.
-- **In-Browser Shell:** Execute commands directly in your running pods.
-- **Secrets Editor:** Live CRUD for environment variables with zero-downtime rolling restart.
-- **1-Click SQL Backup:** Instant streaming download of full database SQL dumps.
-- **Deployment History & Rollback:** View past Helm releases and roll back in one click.
-
 ### Admin Dashboard (`idlistack admin`)
 Running `idlistack admin` launches the multi-tenant administration console on `http://127.0.0.1:4202`:
 - **Cluster Capacity:** Aggregate node CPU, Memory, and Pod utilization.
@@ -263,7 +255,7 @@ NODE_ENV = "production"
 | `idlistack logout` | — | Revoke Frappe session and delete local credentials |
 | `idlistack init` | `-n, --name` | Initialize project and generate `idlistack.toml` |
 | `idlistack up` | `--inspect`, `-d, --detach` | Detect, build, sideload, and deploy to Kubernetes |
-| `idlistack status` | `-c, --cli`, `--no-browser`, `-p, --port` | Show pod status and launch developer web console (4200) |
+| `idlistack status` | — | Show deployment status, pods, and service URL |
 | `idlistack admin` | `-p, --port`, `--no-browser` | Launch multi-tenant cluster Admin Dashboard (4202) |
 | `idlistack logs` | `-f, --follow`, `-t, --tail` | Stream live container logs from Kubernetes |
 | `idlistack env set` | `KEY=VALUE...` | Set Kubernetes Secrets for the application |

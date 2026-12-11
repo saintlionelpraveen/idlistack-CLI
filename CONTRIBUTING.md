@@ -22,8 +22,8 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
 ## 1. Ways to Contribute
 
 - :bug: **Report Bugs:** Found an application stack that fails detection, an OCI build failure, or a K3s/Helm rollout edge case? Let us know!
-- :sparkles: **Add Framework / Stack Detection:** Expand our declarative rules in `internal/detect/rules.json` and `internal/detect/frameworks.json`.
-- :computer: **Enhance the Web Dashboard (`idlistack status`):** Improve live metrics, terminal UX, service CRUD, or SQL backup workflows in `internal/dashboard/`.
+- :sparkles: **Add Framework / Stack Detection:** Expand our declarative rules in `internal/detect/frameworks.json`.
+- :computer: **Enhance the Admin Dashboard (`idlistack admin`):** Improve cluster telemetry, pod controls, or SaaS control-plane workflows in `internal/admin/` and `internal/saas/`.
 - :puzzle_piece: **Improve the VS Code Extension:** Add new IDE commands or UI polish in `vscode-extension/`.
 - :books: **Improve Documentation & Installer:** Help refine `README.md`, `PRODUCTION_ARCHITECTURE.md`, or `install.sh` for new Linux distributions.
 
@@ -104,18 +104,19 @@ Idlistack-CLI/
 │   ├── init.go                   # idlistack init (scaffolds idlistack.toml)
 │   ├── up.go                     # idlistack up (6-stage build & deploy pipeline)
 │   ├── down.go                   # idlistack down (Helm uninstall & namespace cleanup)
-│   ├── status.go                 # idlistack status (CLI status & Web Dashboard launcher)
+│   ├── status.go                 # idlistack status (live deployment & pod status)
 │   ├── logs.go                   # idlistack logs (live pod log streaming)
 │   └── env.go                    # idlistack env set/list (Kubernetes Secret management)
 ├── internal/
-│   ├── app/                      # Core 6-stage pipeline orchestration
-│   ├── auth/                     # Keycloak OIDC client & token verification
-│   ├── buildplan/                # Normalized buildplan.json schema & serialization
-│   ├── config/                   # idlistack.toml parser and validation
-│   ├── dashboard/                # Embedded Go HTTP/SSE Web Console (port 4200)
-│   ├── detect/                   # Multi-layer stack detection (Railpack + JSON rules)
+│   ├── admin/                    # Admin Dashboard HTTP server & UI (port 4202)
+│   ├── app/                      # File-system scanning index for framework detection
+│   ├── auth/                     # Frappe auth client, session & Teleport kubeconfig handling
+│   ├── buildplan/                # Normalized buildplan schema & serialization
+│   ├── config/                   # .idlistack.json project state parser and migration
+│   ├── detect/                   # Multi-layer stack detection (Railpack + frameworks.json)
 │   ├── k8s/                      # K3s containerd sideloader, Helm deployer, RBAC
-│   └── ui/                       # Terminal spinner, tables, and colored output
+│   ├── saas/                     # Multi-tenant SaaS Cloud control-plane API & M2M client
+│   └── ui/                       # Terminal banner and colored output helpers
 └── vscode-extension/             # Official IdliStack VS Code Extension
 ```
 
@@ -124,7 +125,7 @@ Idlistack-CLI/
 ## 5. Adding or Improving Stack Detection Rules
 
 IdliStack detects frameworks without requiring a `Dockerfile`:
-1. Check [`internal/detect/rules.json`](internal/detect/rules.json) and [`internal/detect/frameworks.json`](internal/detect/frameworks.json) to add or refine framework heuristics.
+1. Check [`internal/detect/frameworks.json`](internal/detect/frameworks.json) to add or refine framework heuristics.
 2. Add unit tests in [`internal/detect/detect_test.go`](internal/detect/detect_test.go) or [`internal/detect/detect_orchestrator_test.go`](internal/detect/detect_orchestrator_test.go).
 3. Verify all detection tests pass:
    ```bash
@@ -158,7 +159,7 @@ When you open a Pull Request, our template ([`.github/PULL_REQUEST_TEMPLATE.md`]
    - `feat(vscode): add Keycloak OIDC login command to status bar`
 2. **Summary & Motivation:** Explain *what* changed and *why* it is needed.
 3. **Linked Issue:** Reference the issue using `Fixes #<issue-number>` or `Closes #<issue-number>`.
-4. **Component Checklist:** Mark which subsystem (`cmd`, `internal/detect`, `internal/k8s`, `internal/dashboard`, `vscode-extension`, `install.sh`) was touched.
+4. **Component Checklist:** Mark which subsystem (`cmd`, `internal/detect`, `internal/k8s`, `internal/saas`, `internal/admin`, `vscode-extension`, `install.sh`) was touched.
 5. **Verification Output:** Paste the output of `make test`, `make build`, or a screenshot/log of `idlistack up`.
 
 ---

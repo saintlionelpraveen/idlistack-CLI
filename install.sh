@@ -467,16 +467,32 @@ install_railpack_and_cli() {
         chmod 0755 "${user_local_bin}/idlistack" 2>/dev/null || true
         log_success "IdliStack CLI installed to /usr/local/bin and ${user_local_bin}/idlistack."
     else
-        log_info "Downloading compiled IdliStack CLI binary to /usr/local/bin/idlistack..."
-        local idli_url="https://raw.githubusercontent.com/saintlionelpraveen/Idlistack-CLI/main/bin/idlistack"
-        if curl -fsSL "$idli_url" -o /tmp/idlistack 2>/dev/null; then
+        log_info "Resolving latest IdliStack CLI release binary..."
+        local go_os="linux" go_arch="amd64"
+        case "$(uname -m)" in
+            aarch64|arm64) go_arch="arm64" ;;
+        esac
+        local release_url=""
+        release_url="$(curl -fsSL "https://api.github.com/repos/saintlionelpraveen/Idlistack-CLI/releases/latest" 2>/dev/null | grep -Eo "https://[^\"]+idlistack_[^\"/]+_${go_os}_${go_arch}" | head -n 1 || true)"
+        if [ -n "$release_url" ] && curl -fsSL "$release_url" -o /tmp/idlistack 2>/dev/null; then
             run_as_root mv /tmp/idlistack /usr/local/bin/idlistack
             run_as_root chmod 0755 /usr/local/bin/idlistack
             cp /usr/local/bin/idlistack "${user_local_bin}/idlistack" 2>/dev/null || true
             chmod 0755 "${user_local_bin}/idlistack" 2>/dev/null || true
             log_success "IdliStack CLI binary installed globally to /usr/local/bin/idlistack."
+        elif [ -f "${script_dir}/go.mod" ] && command -v go >/dev/null 2>&1; then
+            log_info "Building IdliStack CLI from source..."
+            if (cd "${script_dir}" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /tmp/idlistack .); then
+                run_as_root mv /tmp/idlistack /usr/local/bin/idlistack
+                run_as_root chmod 0755 /usr/local/bin/idlistack
+                cp /usr/local/bin/idlistack "${user_local_bin}/idlistack" 2>/dev/null || true
+                chmod 0755 "${user_local_bin}/idlistack" 2>/dev/null || true
+                log_success "IdliStack CLI built and installed to /usr/local/bin/idlistack."
+            else
+                log_warn "Could not build CLI binary from source."
+            fi
         else
-            log_warn "Could not fetch standalone CLI binary. Note: The VS Code extension includes the CLI pre-bundled."
+            log_warn "Could not fetch standalone CLI binary. Run 'make build && make install' from the repository."
         fi
     fi
     run_as_root chown -R "${TARGET_USER}:${TARGET_USER}" "${user_local_bin}" 2>/dev/null || true

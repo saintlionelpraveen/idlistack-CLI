@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"archive/zip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -364,14 +364,14 @@ func calculateDirSize(path string) (int64, error) {
 	var size int64
 	ignorePatterns := loadIgnorePatterns(path)
 
-	err := filepath.Walk(path, func(p string, info os.FileInfo, err error) error {
+	err := filepath.WalkDir(path, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil // skip errors
 		}
 		relPath, _ := filepath.Rel(path, p)
 
 		// Skip ignored directories
-		if info.IsDir() {
+		if d.IsDir() {
 			if shouldIgnore(relPath, ignorePatterns) {
 				return filepath.SkipDir
 			}
@@ -379,7 +379,9 @@ func calculateDirSize(path string) (int64, error) {
 		}
 
 		if !shouldIgnore(relPath, ignorePatterns) {
-			size += info.Size()
+			if info, iErr := d.Info(); iErr == nil {
+				size += info.Size()
+			}
 		}
 		return nil
 	})
@@ -617,6 +619,8 @@ func isPlaceholderCmd(cmd string) bool {
 	return strings.HasPrefix(trimmed, "(") && strings.HasSuffix(trimmed, ")")
 }
 
+var phpMinorVerRe = regexp.MustCompile(`(\d+\.\d+)`)
+
 // resolveBaseImage determines the correct Docker base image from the build plan.
 // It uses the detected runtime version to pick the right image tag.
 // When no version is detected, it uses Docker's built-in rolling aliases
@@ -656,8 +660,7 @@ func resolveBaseImage(plan *buildplan.Plan) string {
 	case "php":
 		version := "8.2" // Modern stable production PHP
 		if plan.Runtime != "" && plan.Runtime != "8" && plan.Runtime != "latest" && plan.Runtime != "lts" {
-			re := regexp.MustCompile(`(\d+\.\d+)`)
-			if m := re.FindStringSubmatch(plan.Runtime); len(m) > 1 {
+			if m := phpMinorVerRe.FindStringSubmatch(plan.Runtime); len(m) > 1 {
 				version = m[1]
 			} else {
 				version = plan.Runtime
@@ -694,56 +697,6 @@ func resolveBaseImage(plan *buildplan.Plan) string {
 	default:
 		return "ubuntu:latest"
 	}
-}
-
-func ensureK3sRunning(ctx context.Context) error {
-	// 1. Quick check: is K3s containerd socket responsive?
-	if exec.CommandContext(ctx, "k3s", "ctr", "c", "ls").Run() == nil {
-		return nil
-	}
-	if exec.CommandContext(ctx, "sudo", "-n", "k3s", "ctr", "c", "ls").Run() == nil {
-		return nil
-	}
-
-	// 2. Fix /run/k3s/containerd/containerd.sock permissions via in-cluster DaemonSet (no sudo required)
-	k8s.EnsureContainerdSocketPermissions(ctx)
-	if exec.CommandContext(ctx, "k3s", "ctr", "c", "ls").Run() == nil {
-		return nil
-	}
-
-	ui.Warn("K3s containerd socket is not responding. Restarting K3s service...")
-
-	// 3. Restart k3s service to revive containerd
-	restartSudoN := exec.CommandContext(ctx, "sudo", "-n", "systemctl", "restart", "k3s")
-	if restartSudoN.Run() != nil {
-		restartDirect := exec.CommandContext(ctx, "systemctl", "restart", "k3s")
-		if restartDirect.Run() != nil {
-			restartInteractive := exec.CommandContext(ctx, "sudo", "systemctl", "restart", "k3s")
-			restartInteractive.Stdin = os.Stdin
-			restartInteractive.Stdout = os.Stdout
-			restartInteractive.Stderr = os.Stderr
-			_ = restartInteractive.Run()
-		}
-	}
-
-	// 4. Ensure containerd socket permissions
-	_ = exec.CommandContext(ctx, "sudo", "-n", "chmod", "666", "/run/k3s/containerd/containerd.sock").Run()
-	k8s.EnsureContainerdSocketPermissions(ctx)
-
-	// 5. Wait up to 15 seconds for containerd socket to be ready
-	for i := 0; i < 15; i++ {
-		time.Sleep(1 * time.Second)
-		if exec.CommandContext(ctx, "k3s", "ctr", "c", "ls").Run() == nil {
-			ui.Success("K3s containerd is active and ready.")
-			return nil
-		}
-		if exec.CommandContext(ctx, "sudo", "-n", "k3s", "ctr", "c", "ls").Run() == nil {
-			ui.Success("K3s containerd is active and ready.")
-			return nil
-		}
-	}
-
-	return fmt.Errorf("K3s containerd socket is not responding. Restart it with: sudo systemctl restart k3s")
 }
 
 func fallbackTarLoad(ctx context.Context, imageTag string) error {
@@ -831,61 +784,6 @@ func ensureHostDockerImage(ctx context.Context, img string) {
 	_ = pullCmd.Run()
 }
 
-// zipDirectory creates a zip archive of the project (unused for now, for future remote upload)
-func zipDirectory(source, target string, ignorePatterns []string) error {
-	zipFile, err := os.Create(target)
-	if err != nil {
-		return err
-	}
-	defer zipFile.Close()
-
-	writer := zip.NewWriter(zipFile)
-	defer writer.Close()
-
-	return filepath.Walk(source, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil
-		}
-
-		relPath, _ := filepath.Rel(source, path)
-		if relPath == "." {
-			return nil
-		}
-
-		if info.IsDir() {
-			if shouldIgnore(relPath, ignorePatterns) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-
-		if shouldIgnore(relPath, ignorePatterns) {
-			return nil
-		}
-
-		header, err := zip.FileInfoHeader(info)
-		if err != nil {
-			return err
-		}
-		header.Name = relPath
-		header.Method = zip.Deflate
-
-		w, err := writer.CreateHeader(header)
-		if err != nil {
-			return err
-		}
-
-		f, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-
-		_, err = io.Copy(w, f)
-		return err
-	})
-}
-
 // ensureBuildKitDaemon checks if BUILDKIT_HOST is set; if not, checks if Docker is available
 // and ensures a local moby/buildkit container is running, returning its connection URL.
 func ensureBuildKitDaemon(ctx context.Context) (string, error) {
@@ -940,14 +838,17 @@ func ensurePHPExtensions(projectDir string) {
 	// Scan PHP files for common database and utility extensions
 	exts := make(map[string]bool)
 
-	_ = filepath.Walk(projectDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
-			if info != nil && info.IsDir() && (info.Name() == ".git" || info.Name() == ".idlistack") {
+	_ = filepath.WalkDir(projectDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == ".idlistack" || d.Name() == "vendor" {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if !strings.HasSuffix(info.Name(), ".php") {
+		if !strings.HasSuffix(d.Name(), ".php") {
 			return nil
 		}
 
@@ -989,12 +890,13 @@ func ensurePHPExtensions(projectDir string) {
 		return
 	}
 
-	reqMap := make(map[string]string)
-	var extNames []string
+	reqMap := make(map[string]string, len(exts))
+	extNames := make([]string, 0, len(exts))
 	for ext := range exts {
 		reqMap[ext] = "*"
 		extNames = append(extNames, ext)
 	}
+	sort.Strings(extNames)
 
 	compObj := map[string]interface{}{
 		"name":        "idlistack/app",

@@ -52,11 +52,7 @@ func runDown(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	namespace := k8s.ResolveNamespace(ctx, cfg.Deploy.Namespace, cfg.Project.Name)
-	appName := k8s.CleanAppName(cfg.Project.Name)
-	if appName == "" || appName == "app" {
-		appName = k8s.CleanAppName(namespace)
-	}
+	namespace, appName := resolveTargetApp(ctx, cfg)
 
 	if !downForce {
 		ui.Warn(fmt.Sprintf("This will delete application %s in namespace %s", color.CyanString(appName), color.RedString(namespace)))

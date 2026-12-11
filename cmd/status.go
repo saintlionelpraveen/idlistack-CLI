@@ -4,10 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 
 	"github.com/fatih/color"
+	"github.com/idlistack/cli/internal/auth"
 	"github.com/idlistack/cli/internal/config"
 	"github.com/idlistack/cli/internal/k8s"
 	"github.com/idlistack/cli/internal/ui"
@@ -35,32 +35,32 @@ func runStatus(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	namespace := k8s.ResolveNamespace(cmd.Context(), cfg.Deploy.Namespace, cfg.Project.Name)
-	name := k8s.CleanAppName(cfg.Project.Name)
-	if name == "" || name == "app" {
-		name = k8s.CleanAppName(namespace)
-	}
+	namespace, name := resolveTargetApp(cmd.Context(), cfg)
 
 	ui.PrintBanner()
 	fmt.Printf("  Project:   %s\n", color.CyanString(name))
 	fmt.Printf("  Namespace: %s\n\n", namespace)
 
-	deployCmd := exec.CommandContext(cmd.Context(), "kubectl", "get", "deployment", name, "-n", namespace, "-o", "json")
+	deployCmd := auth.KubectlCommand(cmd.Context(), "get", "deployment", name, "-n", namespace, "-o", "json")
 	out, err := deployCmd.Output()
 	if err != nil {
 		ui.Warn("No active deployment found")
 		return nil
 	}
 
-	var deploy map[string]interface{}
-	json.Unmarshal(out, &deploy)
-	st := deploy["status"].(map[string]interface{})
-	sp := deploy["spec"].(map[string]interface{})
-	ready := 0
-	if r, ok := st["readyReplicas"]; ok {
-		ready = int(r.(float64))
+	var deploy struct {
+		Spec struct {
+			Replicas int `json:"replicas"`
+		} `json:"spec"`
+		Status struct {
+			ReadyReplicas int `json:"readyReplicas"`
+		} `json:"status"`
 	}
-	desired := int(sp["replicas"].(float64))
+	if err := json.Unmarshal(out, &deploy); err != nil {
+		return fmt.Errorf("failed to parse deployment status: %w", err)
+	}
+	ready := deploy.Status.ReadyReplicas
+	desired := deploy.Spec.Replicas
 
 	statusText := color.GreenString("● Running")
 	if ready == 0 {
@@ -71,19 +71,17 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	fmt.Printf("  Status: %s (%d/%d)\n", statusText, ready, desired)
 
 	// Get URL via K3s Node IP and Service NodePort
-	var appURL string
-	portCmd := exec.CommandContext(cmd.Context(), "kubectl", "get", "svc", name, "-n", namespace, "-o", `jsonpath={.spec.ports[0].nodePort}`)
+	portCmd := auth.KubectlCommand(cmd.Context(), "get", "svc", name, "-n", namespace, "-o", `jsonpath={.spec.ports[0].nodePort}`)
 	if portOut, err := portCmd.Output(); err == nil {
 		nodePort := strings.TrimSpace(string(portOut))
-		nodeIp := k8s.GetNodeIP(cmd.Context())
+		nodeIP := k8s.GetNodeIP(cmd.Context())
 		if nodePort != "" {
-			appURL = fmt.Sprintf("http://%s:%s", nodeIp, nodePort)
-			fmt.Printf("  URL:    %s\n", color.CyanString(appURL))
+			fmt.Printf("  URL:    %s\n", color.CyanString(fmt.Sprintf("http://%s:%s", nodeIP, nodePort)))
 		}
 	}
 
 	fmt.Println()
-	podsCmd := exec.CommandContext(cmd.Context(), "kubectl", "get", "pods", "-n", namespace, "-l", fmt.Sprintf("app=%s", name))
+	podsCmd := auth.KubectlCommand(cmd.Context(), "get", "pods", "-n", namespace, "-l", fmt.Sprintf("app=%s", name))
 	podsCmd.Stdout = os.Stdout
 	podsCmd.Stderr = os.Stderr
 	_ = podsCmd.Run()

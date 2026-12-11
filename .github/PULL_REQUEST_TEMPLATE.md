@@ -14,7 +14,7 @@
 - [ ] ✨ **New Feature** (`feat:`) — Non-breaking change that adds functionality
 - [ ] 🔍 **Stack Detection** (`feat(detect):` / `fix(detect):`) — New or improved framework/runtime detection rules
 - [ ] ☸️ **Kubernetes / Helm / K3s** (`feat(cluster):` / `fix(cluster):`) — Sideloading, Helm chart, PVC, or RBAC update
-- [ ] 🖥️ **Web Dashboard** (`feat(dashboard):` / `fix(dashboard):`) — Embedded console UI (`idlistack status`) or SSE/API update
+- [ ] 🖥️ **SaaS / Admin Console** (`feat(saas):` / `fix(admin):`) — Multi-tenant SaaS API or Admin Console update
 - [ ] 🧩 **VS Code Extension** (`feat(vscode):` / `fix(vscode):`) — Extension commands, status bar, or packaging update
 - [ ] 🔐 **Authentication & Security** (`feat(auth):` / `fix(auth):`) — Keycloak OIDC or K3s RBAC changes
 - [ ] ⚡ **Refactoring** (`refactor:`) — Code improvement that neither fixes a bug nor adds a feature
@@ -27,7 +27,7 @@
 - [ ] `internal/detect/` (Railpack & JSON Detection Engine)
 - [ ] `internal/buildplan/` (Build Plan Schema)
 - [ ] `internal/k8s/` (K3s Sideloader, Helm Deployer, Sidecars, RBAC)
-- [ ] `internal/dashboard/` (Interactive Web Console)
+- [ ] `internal/saas/` / `internal/admin/` (SaaS Control Plane & Admin Console)
 - [ ] `internal/auth/` (Keycloak OIDC Authentication)
 - [ ] `vscode-extension/` (VS Code Extension)
 - [ ] `install.sh` / `Makefile` (Installer & Build Tooling)

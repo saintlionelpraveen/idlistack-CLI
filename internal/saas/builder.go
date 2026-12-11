@@ -951,11 +951,6 @@ func BuildDockerConfigJSON(registryHost, username, password string) ([]byte, err
 	return json.Marshal(payload)
 }
 
-// BuildAndPushImage builds with remote/in-cluster BuildKit via buildctl and pushes directly to the configured registry.
-func BuildAndPushImage(ctx context.Context, buildkitAddr, projectDir, dockerfilePath, imageRef string, logFn func(string)) error {
-	return BuildAndPushImageWithAuth(ctx, buildkitAddr, projectDir, dockerfilePath, imageRef, RegistryAuth{}, logFn)
-}
-
 // BuildAndPushImageWithAuth builds with BuildKit via buildctl and pushes with optional registry credentials.
 func BuildAndPushImageWithAuth(ctx context.Context, buildkitAddr, projectDir, dockerfilePath, imageRef string, auth RegistryAuth, logFn func(string)) error {
 	outputOpt := fmt.Sprintf("type=image,name=%s,push=true", imageRef)
@@ -989,8 +984,9 @@ func BuildAndPushImageWithAuth(ctx context.Context, buildkitAddr, projectDir, do
 		if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), cfgJSON, 0600); err != nil {
 			return fmt.Errorf("write temp docker config.json: %w", err)
 		}
-		var env []string
-		for _, kv := range os.Environ() {
+		environ := os.Environ()
+		env := make([]string, 0, len(environ)+1)
+		for _, kv := range environ {
 			if !strings.HasPrefix(kv, "DOCKER_CONFIG=") {
 				env = append(env, kv)
 			}

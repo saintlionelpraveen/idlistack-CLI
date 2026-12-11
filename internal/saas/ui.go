@@ -23,7 +23,6 @@ const DashboardHTML = `<!doctype html>
     button.sec { background:#1c2847; color:var(--txt); border:1px solid var(--border); }
     button.danger { background:#451a1f; color:#fca5a5; border:1px solid #7f1d1d; }
     .muted { color:var(--muted); font-size:.9rem; }
-    .token-box { background:#080d1a; border:1px dashed var(--border); padding:10px 12px; border-radius:8px; word-break:break-all; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:.82rem; margin-top:10px; }
     table { width:100%; border-collapse:collapse; margin-top:12px; }
     th, td { text-align:left; padding:10px 8px; border-bottom:1px solid var(--border); font-size:.92rem; }
     a { color:var(--acc); text-decoration:none; }
@@ -65,11 +64,9 @@ const DashboardHTML = `<!doctype html>
           </div>
           <div class="row">
             <button class="sec" onclick="loadApps()">Refresh</button>
-            <button class="sec" onclick="copyToken()">Copy API Token</button>
             <button class="danger" onclick="logout()">Sign Out</button>
           </div>
         </div>
-        <div id="tokenBox" class="token-box" style="display:none"></div>
       </div>
 
       <div class="card">
@@ -117,18 +114,12 @@ function logout(){
   document.getElementById('authCard').style.display = 'block';
   document.getElementById('appPanel').style.display = 'none';
 }
-function copyToken(){
-  const box = document.getElementById('tokenBox');
-  box.style.display = 'block';
-  box.textContent = token;
-  navigator.clipboard && navigator.clipboard.writeText(token).catch(()=>{});
-}
 async function refreshSession(){
   if (!token) return;
   try {
     const me = await api('/api/v1/auth/me');
     document.getElementById('userEmail').textContent = me.email;
-    document.getElementById('maxApps').textContent = me.maxApps || 5;
+    document.getElementById('maxApps').textContent = me.maxApps !== undefined ? me.maxApps : 5;
     document.getElementById('authCard').style.display = 'none';
     document.getElementById('appPanel').style.display = 'block';
     await loadApps();
@@ -141,7 +132,7 @@ async function loadApps(){
     const apps = data.apps || [];
     document.getElementById('appCount').textContent = apps.length;
     if (!apps.length) {
-      body.innerHTML = '<tr><td colspan="5" class="muted">No deployments yet. Open any project in VS Code and run <code>IdliStack: Deploy (Up)</code>.</td></tr>';
+      body.innerHTML = '<tr><td colspan="5" class="muted">No deployments yet. Open a project in VS Code and deploy from the IdliStack sidebar.</td></tr>';
       return;
     }
     body.innerHTML = apps.map(a => {

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"text/template"
 
 	"github.com/idlistack/cli/internal/app"
@@ -45,31 +46,150 @@ type DetectCondition struct {
 //go:embed frameworks.json
 var defaultFrameworksJSON []byte
 
-func detectWithRules(projectDir string, cfg *config.Config, verbose bool) (*buildplan.Plan, error) {
-	var data []byte
+var (
+	defaultFWOnce   sync.Once
+	defaultFWConfig FrameworksConfig
+	defaultFWErr    error
 
-	// 1. Load the dynamic rules file (can be placed in ~/.idlistack/ or embedded in binary)
+	runtimeTxtRe      = regexp.MustCompile(`python-(\d+\.\d+(\.\d+)?)`)
+	pyprojectPythonRe = regexp.MustCompile(`requires-python\s*=\s*["><=~^\s]*(\d+\.\d+)`)
+	goModVersionRe    = regexp.MustCompile(`(?m)^go\s+(\d+\.\d+(\.\d+)?)`)
+	cargoVersionRe    = regexp.MustCompile(`(?:rust-version|edition)\s*=\s*"([^"]+)"`)
+	frappeInitVerRe   = regexp.MustCompile(`__version__\s*=\s*["']([^"']+)["']`)
+	pyprojectVerRe    = regexp.MustCompile(`version\s*=\s*["']([^"']+)["']`)
+
+	pyFrameworkVerRe = map[string][]*regexp.Regexp{
+		"django": {
+			regexp.MustCompile(`(?i)django[=~><^]*([\d\.]+)`),
+			regexp.MustCompile(`(?i)django[=~><^"'\s]*([\d\.]+)`),
+		},
+		"fastapi": {
+			regexp.MustCompile(`(?i)fastapi[=~><^]*([\d\.]+)`),
+			regexp.MustCompile(`(?i)fastapi[=~><^"'\s]*([\d\.]+)`),
+		},
+		"flask": {
+			regexp.MustCompile(`(?i)flask[=~><^]*([\d\.]+)`),
+			regexp.MustCompile(`(?i)flask[=~><^"'\s]*([\d\.]+)`),
+		},
+	}
+)
+
+func loadFrameworksConfig() (FrameworksConfig, error) {
 	home, _ := os.UserHomeDir()
 	rulesPath := filepath.Join(home, ".idlistack", "frameworks.json")
-	
 	if d, err := os.ReadFile(rulesPath); err == nil {
-		data = d
-	} else {
-		data = defaultFrameworksJSON
+		var custom FrameworksConfig
+		if err := json.Unmarshal(d, &custom); err != nil {
+			return FrameworksConfig{}, fmt.Errorf("failed to parse frameworks.json: %w", err)
+		}
+		return custom, nil
 	}
+	defaultFWOnce.Do(func() {
+		if err := json.Unmarshal(defaultFrameworksJSON, &defaultFWConfig); err != nil {
+			defaultFWErr = fmt.Errorf("failed to parse frameworks.json: %w", err)
+		}
+	})
+	return defaultFWConfig, defaultFWErr
+}
 
-	var config FrameworksConfig
-	if err := json.Unmarshal(data, &config); err != nil {
-		return nil, fmt.Errorf("failed to parse frameworks.json: %w", err)
+type manifestCache struct {
+	app            *app.App
+	pkgLoaded      bool
+	pkgDeps        map[string]string
+	pkgDevDeps     map[string]string
+	reqLoaded      bool
+	reqLower       string
+	pyProjLoaded   bool
+	pyProjLower    string
+	goModLoaded    bool
+	goModContent   string
+	cargoLoaded    bool
+	cargoContent   string
+}
+
+func (m *manifestCache) hasNodeDep(dep string) bool {
+	if !m.pkgLoaded {
+		m.pkgLoaded = true
+		if m.app.HasFile("package.json") {
+			var pkg struct {
+				Dependencies    map[string]string `json:"dependencies"`
+				DevDependencies map[string]string `json:"devDependencies"`
+			}
+			if m.app.ReadJSON("package.json", &pkg) == nil {
+				m.pkgDeps = pkg.Dependencies
+				m.pkgDevDeps = pkg.DevDependencies
+			}
+		}
+	}
+	if _, ok := m.pkgDeps[dep]; ok {
+		return true
+	}
+	_, ok := m.pkgDevDeps[dep]
+	return ok
+}
+
+func (m *manifestCache) hasPythonDep(dep string) bool {
+	lowDep := strings.ToLower(dep)
+	if !m.reqLoaded {
+		m.reqLoaded = true
+		if m.app.HasFile("requirements.txt") {
+			if c, err := m.app.ReadFile("requirements.txt"); err == nil {
+				m.reqLower = strings.ToLower(string(c))
+			}
+		}
+	}
+	if m.reqLower != "" && strings.Contains(m.reqLower, lowDep) {
+		return true
+	}
+	if !m.pyProjLoaded {
+		m.pyProjLoaded = true
+		if m.app.HasFile("pyproject.toml") {
+			if c, err := m.app.ReadFile("pyproject.toml"); err == nil {
+				m.pyProjLower = strings.ToLower(string(c))
+			}
+		}
+	}
+	return m.pyProjLower != "" && strings.Contains(m.pyProjLower, lowDep)
+}
+
+func (m *manifestCache) hasGoDep(dep string) bool {
+	if !m.goModLoaded {
+		m.goModLoaded = true
+		if m.app.HasFile("go.mod") {
+			if c, err := m.app.ReadFile("go.mod"); err == nil {
+				m.goModContent = string(c)
+			}
+		}
+	}
+	return m.goModContent != "" && strings.Contains(m.goModContent, dep)
+}
+
+func (m *manifestCache) hasRustDep(dep string) bool {
+	if !m.cargoLoaded {
+		m.cargoLoaded = true
+		if m.app.HasFile("Cargo.toml") {
+			if c, err := m.app.ReadFile("Cargo.toml"); err == nil {
+				m.cargoContent = string(c)
+			}
+		}
+	}
+	return m.cargoContent != "" && strings.Contains(m.cargoContent, dep)
+}
+
+func detectWithRules(projectDir string, cfg *config.Config, verbose bool) (*buildplan.Plan, error) {
+	fwCfg, err := loadFrameworksConfig()
+	if err != nil {
+		return nil, err
 	}
 
 	projectApp, err := app.NewApp(projectDir)
 	if err != nil {
 		return nil, err
 	}
+	manifests := &manifestCache{app: projectApp}
 
 	// 2. Iterate over rules and check for a match
-	for _, fw := range config.Frameworks {
+	for _, fw := range fwCfg.Frameworks {
 		matched := false
 
 		// Check files
@@ -90,72 +210,12 @@ func detectWithRules(projectDir string, cfg *config.Config, verbose bool) (*buil
 			}
 		}
 
-		// Check dependencies dynamically across multiple language manifests
+		// Check dependencies dynamically across cached language manifests
 		if !matched && len(fw.Detect.Dependencies) > 0 {
-			// 1. Node.js (package.json)
-			if projectApp.HasFile("package.json") {
-				type PkgJson struct {
-					Dependencies    map[string]string `json:"dependencies"`
-					DevDependencies map[string]string `json:"devDependencies"`
-				}
-				var pkg PkgJson
-				if err := projectApp.ReadJSON("package.json", &pkg); err == nil {
-					for _, dep := range fw.Detect.Dependencies {
-						if _, ok := pkg.Dependencies[dep]; ok {
-							matched = true
-							break
-						}
-						if _, ok := pkg.DevDependencies[dep]; ok {
-							matched = true
-							break
-						}
-					}
-				}
-			}
-
-			// 2. Python (requirements.txt or pyproject.toml)
-			if !matched && projectApp.HasFile("requirements.txt") {
-				if content, err := projectApp.ReadFile("requirements.txt"); err == nil {
-					for _, dep := range fw.Detect.Dependencies {
-						if strings.Contains(strings.ToLower(string(content)), strings.ToLower(dep)) {
-							matched = true
-							break
-						}
-					}
-				}
-			}
-			if !matched && projectApp.HasFile("pyproject.toml") {
-				if content, err := projectApp.ReadFile("pyproject.toml"); err == nil {
-					for _, dep := range fw.Detect.Dependencies {
-						if strings.Contains(strings.ToLower(string(content)), strings.ToLower(dep)) {
-							matched = true
-							break
-						}
-					}
-				}
-			}
-
-			// 3. Go (go.mod)
-			if !matched && projectApp.HasFile("go.mod") {
-				if content, err := projectApp.ReadFile("go.mod"); err == nil {
-					for _, dep := range fw.Detect.Dependencies {
-						if strings.Contains(string(content), dep) {
-							matched = true
-							break
-						}
-					}
-				}
-			}
-
-			// 4. Rust (Cargo.toml)
-			if !matched && projectApp.HasFile("Cargo.toml") {
-				if content, err := projectApp.ReadFile("Cargo.toml"); err == nil {
-					for _, dep := range fw.Detect.Dependencies {
-						if strings.Contains(string(content), dep) {
-							matched = true
-							break
-						}
-					}
+			for _, dep := range fw.Detect.Dependencies {
+				if manifests.hasNodeDep(dep) || manifests.hasPythonDep(dep) || manifests.hasGoDep(dep) || manifests.hasRustDep(dep) {
+					matched = true
+					break
 				}
 			}
 		}
@@ -283,8 +343,7 @@ func detectRuntimeVersion(projectApp *app.App, provider string) string {
 		// 3. Check runtime.txt
 		if projectApp.HasFile("runtime.txt") {
 			if content, err := projectApp.ReadFile("runtime.txt"); err == nil {
-				re := regexp.MustCompile(`python-(\d+\.\d+(\.\d+)?)`)
-				if m := re.FindStringSubmatch(strings.TrimSpace(string(content))); len(m) > 1 {
+				if m := runtimeTxtRe.FindStringSubmatch(strings.TrimSpace(string(content))); len(m) > 1 {
 					return m[1]
 				}
 			}
@@ -292,8 +351,7 @@ func detectRuntimeVersion(projectApp *app.App, provider string) string {
 		// 4. Check pyproject.toml
 		if projectApp.HasFile("pyproject.toml") {
 			if content, err := projectApp.ReadFile("pyproject.toml"); err == nil {
-				re := regexp.MustCompile(`requires-python\s*=\s*["><=~^\s]*(\d+\.\d+)`)
-				if m := re.FindStringSubmatch(string(content)); len(m) > 1 {
+				if m := pyprojectPythonRe.FindStringSubmatch(string(content)); len(m) > 1 {
 					return m[1]
 				}
 			}
@@ -349,8 +407,7 @@ func detectRuntimeVersion(projectApp *app.App, provider string) string {
 	case "go":
 		if projectApp.HasFile("go.mod") {
 			if c, err := projectApp.ReadFile("go.mod"); err == nil {
-				re := regexp.MustCompile(`(?m)^go\s+(\d+\.\d+(\.\d+)?)`)
-				if m := re.FindStringSubmatch(string(c)); len(m) > 1 {
+				if m := goModVersionRe.FindStringSubmatch(string(c)); len(m) > 1 {
 					return m[1]
 				}
 			}
@@ -366,8 +423,7 @@ func detectRuntimeVersion(projectApp *app.App, provider string) string {
 	case "rust":
 		if projectApp.HasFile("Cargo.toml") {
 			if c, err := projectApp.ReadFile("Cargo.toml"); err == nil {
-				re := regexp.MustCompile(`(?:rust-version|edition)\s*=\s*"([^"]+)"`)
-				if m := re.FindStringSubmatch(string(c)); len(m) > 1 {
+				if m := cargoVersionRe.FindStringSubmatch(string(c)); len(m) > 1 {
 					return m[1]
 				}
 			}
@@ -383,8 +439,7 @@ func detectFrameworkVersion(projectApp *app.App, frameworkID string) string {
 		for _, fpath := range []string{"apps/frappe/frappe/__init__.py", "frappe/__init__.py"} {
 			if projectApp.HasFile(fpath) {
 				if c, err := projectApp.ReadFile(fpath); err == nil {
-					re := regexp.MustCompile(`__version__\s*=\s*["']([^"']+)["']`)
-					if m := re.FindStringSubmatch(string(c)); len(m) > 1 {
+					if m := frappeInitVerRe.FindStringSubmatch(string(c)); len(m) > 1 {
 						return m[1]
 					}
 				}
@@ -392,8 +447,7 @@ func detectFrameworkVersion(projectApp *app.App, frameworkID string) string {
 		}
 		if projectApp.HasFile("apps/frappe/pyproject.toml") {
 			if c, err := projectApp.ReadFile("apps/frappe/pyproject.toml"); err == nil {
-				re := regexp.MustCompile(`version\s*=\s*["']([^"']+)["']`)
-				if m := re.FindStringSubmatch(string(c)); len(m) > 1 {
+				if m := pyprojectVerRe.FindStringSubmatch(string(c)); len(m) > 1 {
 					return m[1]
 				}
 			}
@@ -432,24 +486,17 @@ func detectFrameworkVersion(projectApp *app.App, frameworkID string) string {
 			}
 		}
 	case "django", "fastapi", "flask":
-		depNames := map[string][]string{
-			"django":  {"django", "Django"},
-			"fastapi": {"fastapi", "FastAPI"},
-			"flask":   {"flask", "Flask"},
-		}
-		for _, name := range depNames[frameworkID] {
+		if res, ok := pyFrameworkVerRe[frameworkID]; ok {
 			if projectApp.HasFile("requirements.txt") {
 				if c, err := projectApp.ReadFile("requirements.txt"); err == nil {
-					re := regexp.MustCompile(`(?i)` + regexp.QuoteMeta(name) + `[=~><^]*([\d\.]+)`)
-					if m := re.FindStringSubmatch(string(c)); len(m) > 1 {
+					if m := res[0].FindStringSubmatch(string(c)); len(m) > 1 {
 						return m[1]
 					}
 				}
 			}
 			if projectApp.HasFile("pyproject.toml") {
 				if c, err := projectApp.ReadFile("pyproject.toml"); err == nil {
-					re := regexp.MustCompile(`(?i)` + regexp.QuoteMeta(name) + `[=~><^"'\s]*([\d\.]+)`)
-					if m := re.FindStringSubmatch(string(c)); len(m) > 1 {
+					if m := res[1].FindStringSubmatch(string(c)); len(m) > 1 {
 						return m[1]
 					}
 				}

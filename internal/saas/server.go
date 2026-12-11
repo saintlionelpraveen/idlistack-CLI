@@ -113,13 +113,21 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
 }
 
+func (s *Server) resolveMaxApps(override *int) int {
+	if override != nil {
+		return *override
+	}
+	return s.cfg.MaxAppsPerUser
+}
+
 func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		writeErr(w, http.StatusNotFound, "not found")
 		return
 	}
 	if s.frappe != nil {
-		http.Redirect(w, r, "/console", http.StatusFound)
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, "/console?login=1", http.StatusFound)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -173,17 +181,34 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "valid invite code required")
 		return
 	}
+	req.Email = normalizeEmail(req.Email)
+	req.FullName = strings.TrimSpace(req.FullName)
+	if !emailRe.MatchString(req.Email) {
+		writeErr(w, http.StatusBadRequest, "invalid email address")
+		return
+	}
+	if len(req.Password) < 6 {
+		writeErr(w, http.StatusBadRequest, "password must be at least 6 characters")
+		return
+	}
 	if s.frappe != nil {
 		res, err := s.frappe.Register(r.Context(), req.Email, req.Password, req.FullName)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		_ = s.store.DeleteUserAndApps(res.UserID, res.Email)
+		s.frappe.EvictCache(res.UserID)
+		activeApps := 0
+		if res.ActiveApps != nil {
+			activeApps = *res.ActiveApps
+		}
 		writeJSON(w, http.StatusCreated, map[string]interface{}{
-			"token":   res.Token,
-			"userId":  res.UserID,
-			"email":   res.Email,
-			"maxApps": s.cfg.MaxAppsPerUser,
+			"token":      res.Token,
+			"userId":     res.UserID,
+			"email":      res.Email,
+			"maxApps":    s.resolveMaxApps(res.MaxApps),
+			"activeApps": activeApps,
 		})
 		return
 	}
@@ -198,10 +223,11 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]interface{}{
-		"token":   tok,
-		"userId":  user.ID,
-		"email":   user.Email,
-		"maxApps": s.cfg.MaxAppsPerUser,
+		"token":      tok,
+		"userId":     user.ID,
+		"email":      user.Email,
+		"maxApps":    s.cfg.MaxAppsPerUser,
+		"activeApps": 0,
 	})
 }
 
@@ -220,17 +246,27 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
+	req.Email = normalizeEmail(req.Email)
+	if req.Email == "" || req.Password == "" {
+		writeErr(w, http.StatusBadRequest, "email and password are required")
+		return
+	}
 	if s.frappe != nil {
 		res, err := s.frappe.Login(r.Context(), req.Email, req.Password)
 		if err != nil {
 			writeErr(w, http.StatusUnauthorized, err.Error())
 			return
 		}
+		activeApps := len(s.store.ListUserApps(res.UserID))
+		if res.ActiveApps != nil {
+			activeApps = *res.ActiveApps
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"token":   res.Token,
-			"userId":  res.UserID,
-			"email":   res.Email,
-			"maxApps": s.cfg.MaxAppsPerUser,
+			"token":      res.Token,
+			"userId":     res.UserID,
+			"email":      res.Email,
+			"maxApps":    s.resolveMaxApps(res.MaxApps),
+			"activeApps": activeApps,
 		})
 		return
 	}
@@ -245,10 +281,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"token":   tok,
-		"userId":  user.ID,
-		"email":   user.Email,
-		"maxApps": s.cfg.MaxAppsPerUser,
+		"token":      tok,
+		"userId":     user.ID,
+		"email":      user.Email,
+		"maxApps":    s.cfg.MaxAppsPerUser,
+		"activeApps": len(s.store.ListUserApps(user.ID)),
 	})
 }
 
@@ -542,6 +579,9 @@ func (s *Server) handleDeploy(w http.ResponseWriter, r *http.Request, u *User) {
 		emitErr("deployed in K8s, but failed saving metadata: " + err.Error())
 		return
 	}
+	if s.frappe != nil {
+		s.frappe.EvictVerifyCache(u.ID)
+	}
 
 	sseMu.Lock()
 	sendSSE(w, flusher, map[string]interface{}{
@@ -594,6 +634,9 @@ func (s *Server) handleAppBySlug(w http.ResponseWriter, r *http.Request, u *User
 				return
 			}
 			_ = s.store.DeleteApp(u.ID, slug)
+			if s.frappe != nil {
+				s.frappe.EvictVerifyCache(u.ID)
+			}
 			writeJSON(w, http.StatusOK, map[string]interface{}{"deleted": slug, "namespace": rec.Namespace})
 		default:
 			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")

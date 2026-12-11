@@ -20,6 +20,8 @@ import (
 	"github.com/idlistack/cli/internal/ui"
 )
 
+var localhostRegex = regexp.MustCompile(`https?://(?:localhost|127\.0\.0\.1)(?::\d+)?(/?)`)
+
 // Deployer manages Kubernetes deployments for IdliStack projects
 type Deployer struct {
 	config     *config.Config
@@ -423,7 +425,6 @@ spec:
 	}
 
 	cleanAppUrl := strings.TrimSuffix(appUrl, "/")
-	localhostRegex := regexp.MustCompile(`https?://(?:localhost|127\.0\.0\.1)(?::\d+)?(/?)`)
 
 	for k, v := range d.plan.Env {
 		v = strings.ReplaceAll(v, "{{DB_USER}}", dbUser)
@@ -449,10 +450,12 @@ spec:
 	}
 
 	if len(containerEnv) > 0 {
-		envSection = "\n        env:"
+		var envBuf strings.Builder
+		envBuf.WriteString("\n        env:")
 		for k, v := range containerEnv {
-			envSection += fmt.Sprintf("\n        - name: %s\n          value: \"%s\"", k, v)
+			envBuf.WriteString(fmt.Sprintf("\n        - name: %s\n          value: \"%s\"", k, v))
 		}
+		envSection = envBuf.String()
 	}
 
 	// ─── Generate volume mounts and volumes ─────────────────────────

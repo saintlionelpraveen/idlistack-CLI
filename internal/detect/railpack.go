@@ -25,6 +25,26 @@ import (
 
 const DefaultRailpackVersion = "v0.39.0"
 
+var (
+	phpImgVerRe      = regexp.MustCompile(`php(\d+(\.\d+)+)`)
+	serverNamePortRe = regexp.MustCompile(`:(\d+)`)
+	caddyPortRe      = regexp.MustCompile(`:\{(?:\$PORT:)?(\d+)\}`)
+	miseLangRe       = map[string]*regexp.Regexp{
+		"python": regexp.MustCompile(`(?m)^\s*python\s*=\s*"([^"]+)"`),
+		"node":   regexp.MustCompile(`(?m)^\s*node\s*=\s*"([^"]+)"`),
+		"go":     regexp.MustCompile(`(?m)^\s*go\s*=\s*"([^"]+)"`),
+		"rust":   regexp.MustCompile(`(?m)^\s*rust\s*=\s*"([^"]+)"`),
+		"ruby":   regexp.MustCompile(`(?m)^\s*ruby\s*=\s*"([^"]+)"`),
+		"php":    regexp.MustCompile(`(?m)^\s*php\s*=\s*"([^"]+)"`),
+		"java":   regexp.MustCompile(`(?m)^\s*java\s*=\s*"([^"]+)"`),
+		"elixir": regexp.MustCompile(`(?m)^\s*elixir\s*=\s*"([^"]+)"`),
+		"deno":   regexp.MustCompile(`(?m)^\s*deno\s*=\s*"([^"]+)"`),
+		"bun":    regexp.MustCompile(`(?m)^\s*bun\s*=\s*"([^"]+)"`),
+		"dotnet": regexp.MustCompile(`(?m)^\s*dotnet\s*=\s*"([^"]+)"`),
+	}
+	miseLangOrder = []string{"python", "node", "go", "rust", "ruby", "php", "java", "elixir", "deno", "bun", "dotnet"}
+)
+
 // ResolveRailpackBinary locates the railpack binary.
 // 1. Checks system PATH
 // 2. Checks ~/.idlistack/bin/railpack
@@ -278,9 +298,8 @@ func ParseRailpackPlan(data []byte, projectDir string, verbose bool) (*buildplan
 	for _, step := range rpPlan.Steps {
 		if step.Assets != nil {
 			if miseToml, ok := step.Assets["generated-mise-toml"]; ok {
-				for _, lang := range []string{"python", "node", "go", "rust", "ruby", "php", "java", "elixir", "deno", "bun", "dotnet"} {
-					re := regexp.MustCompile(fmt.Sprintf(`(?m)^\s*%s\s*=\s*"([^"]+)"`, regexp.QuoteMeta(lang)))
-					if m := re.FindStringSubmatch(miseToml); len(m) > 1 {
+				for _, lang := range miseLangOrder {
+					if m := miseLangRe[lang].FindStringSubmatch(miseToml); len(m) > 1 {
 						if plan.Provider == "" {
 							plan.Provider = lang
 							plan.DetectedFramework = lang
@@ -307,8 +326,7 @@ func ParseRailpackPlan(data []byte, projectDir string, verbose bool) (*buildplan
 						plan.DetectedFramework = "frankenphp"
 					}
 					// Extract PHP version: e.g. php8.4.25 -> 8.4.25 or 8.4
-					vRe := regexp.MustCompile(`php(\d+(\.\d+)+)`)
-					if vm := vRe.FindStringSubmatch(img); len(vm) > 1 {
+					if vm := phpImgVerRe.FindStringSubmatch(img); len(vm) > 1 {
 						if plan.Runtime == "" {
 							plan.Runtime = vm[1]
 							plan.StackVersion = vm[1]
@@ -479,8 +497,7 @@ func ParseRailpackPlan(data []byte, projectDir string, verbose bool) (*buildplan
 			// Check if any step variables specify a port
 			for _, step := range rpPlan.Steps {
 				if sname, ok := step.Variables["SERVER_NAME"]; ok {
-					pRe := regexp.MustCompile(`:(\d+)`)
-					if pm := pRe.FindStringSubmatch(sname); len(pm) > 1 {
+					if pm := serverNamePortRe.FindStringSubmatch(sname); len(pm) > 1 {
 						var p int
 						fmt.Sscanf(pm[1], "%d", &p)
 						if p > 0 {
@@ -491,8 +508,7 @@ func ParseRailpackPlan(data []byte, projectDir string, verbose bool) (*buildplan
 				}
 				if step.Assets != nil {
 					if caddy, ok := step.Assets["Caddyfile"]; ok {
-						pRe := regexp.MustCompile(`:\{(?:\$PORT:)?(\d+)\}`)
-						if pm := pRe.FindStringSubmatch(caddy); len(pm) > 1 {
+						if pm := caddyPortRe.FindStringSubmatch(caddy); len(pm) > 1 {
 							var p int
 							fmt.Sscanf(pm[1], "%d", &p)
 							if p > 0 {
@@ -636,18 +652,59 @@ func FallbackFileDetection(projectDir string, verbose bool) (*buildplan.Plan, er
 	plan.DetectionSource = "heuristic"
 	plan.DetectionConfidence = "medium"
 
-	// 1. Check manifests (root and up to 2 subfolder levels)
-	pkgJSON := findFileRecursive(projectDir, "package.json", 2)
-	reqTxt := findFileRecursive(projectDir, "requirements.txt", 2)
-	pyProj := findFileRecursive(projectDir, "pyproject.toml", 2)
-	pipfile := findFileRecursive(projectDir, "Pipfile", 2)
-	setupPy := findFileRecursive(projectDir, "setup.py", 2)
-	compJSON := findFileRecursive(projectDir, "composer.json", 2)
-	goMod := findFileRecursive(projectDir, "go.mod", 2)
-	cargoToml := findFileRecursive(projectDir, "Cargo.toml", 2)
-	indexHTML := findFileRecursive(projectDir, "index.html", 2)
-	gemfile := findFileRecursive(projectDir, "Gemfile", 2)
-	pomXML := findFileRecursive(projectDir, "pom.xml", 2)
+	// Single-pass scan for manifests, entry files, and extensions
+	filesByName := make(map[string]string)
+	firstByExt := make(map[string]string)
+	_ = filepath.WalkDir(projectDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return filepath.SkipDir
+		}
+		if d.IsDir() {
+			if isIgnoredDir(d.Name()) {
+				return filepath.SkipDir
+			}
+			rel, _ := filepath.Rel(projectDir, p)
+			if rel != "." && strings.Count(rel, string(os.PathSeparator)) > 3 {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, _ := filepath.Rel(projectDir, p)
+		parentDepth := strings.Count(filepath.Dir(rel), string(os.PathSeparator))
+		if filepath.Dir(rel) == "." {
+			parentDepth = 0
+		}
+		name := d.Name()
+		if parentDepth <= 2 {
+			if _, exists := filesByName[name]; !exists {
+				filesByName[name] = p
+			}
+		}
+		ext := filepath.Ext(name)
+		if ext != "" {
+			if _, exists := firstByExt[ext]; !exists {
+				firstByExt[ext] = p
+			}
+		}
+		return nil
+	})
+
+	pkgJSON := filesByName["package.json"]
+	reqTxt := filesByName["requirements.txt"]
+	pyProj := filesByName["pyproject.toml"]
+	pipfile := filesByName["Pipfile"]
+	setupPy := filesByName["setup.py"]
+	compJSON := filesByName["composer.json"]
+	goMod := filesByName["go.mod"]
+	cargoToml := filesByName["Cargo.toml"]
+	indexHTML := filesByName["index.html"]
+	gemfile := filesByName["Gemfile"]
+	pomXML := filesByName["pom.xml"]
+
+	relSlash := func(p string) string {
+		rel, _ := filepath.Rel(projectDir, p)
+		return filepath.ToSlash(rel)
+	}
 
 	if pkgJSON != "" {
 		plan.Provider = "node"
@@ -656,8 +713,7 @@ func FallbackFileDetection(projectDir string, verbose bool) (*buildplan.Plan, er
 		plan.InstallCmd = "npm install"
 		plan.StartCmd = "npm start"
 
-		relPkg, _ := filepath.Rel(projectDir, pkgJSON)
-		pkgDir := filepath.Dir(relPkg)
+		pkgDir := filepath.Dir(relSlash(pkgJSON))
 
 		if data, err := os.ReadFile(pkgJSON); err == nil {
 			var pkg struct {
@@ -674,87 +730,80 @@ func FallbackFileDetection(projectDir string, verbose bool) (*buildplan.Plan, er
 		}
 
 		if pkgDir != "." && pkgDir != "" {
-			plan.InstallCmd = fmt.Sprintf("cd %s && %s", filepath.ToSlash(pkgDir), plan.InstallCmd)
-			plan.StartCmd = fmt.Sprintf("cd %s && %s", filepath.ToSlash(pkgDir), plan.StartCmd)
+			plan.InstallCmd = fmt.Sprintf("cd %s && %s", pkgDir, plan.InstallCmd)
+			plan.StartCmd = fmt.Sprintf("cd %s && %s", pkgDir, plan.StartCmd)
 		}
-	} else if reqTxt != "" || pyProj != "" || pipfile != "" || setupPy != "" || hasAnyExtensionRecursive(projectDir, ".py", 3) {
+	} else if reqTxt != "" || pyProj != "" || pipfile != "" || setupPy != "" || firstByExt[".py"] != "" {
 		plan.Provider = "python"
 		plan.Stack = "python"
 		plan.Port = 8000
 		if reqTxt != "" {
-			relReq, _ := filepath.Rel(projectDir, reqTxt)
-			plan.InstallCmd = fmt.Sprintf("pip install -r %s", filepath.ToSlash(relReq))
+			plan.InstallCmd = fmt.Sprintf("pip install -r %s", relSlash(reqTxt))
 		}
-		if findFileRecursive(projectDir, "manage.py", 2) != "" {
+		switch {
+		case filesByName["manage.py"] != "":
 			plan.StartCmd = "python manage.py runserver 0.0.0.0:8000"
 			plan.DetectedFramework = "django"
-		} else if findFileRecursive(projectDir, "app.py", 2) != "" {
-			relApp, _ := filepath.Rel(projectDir, findFileRecursive(projectDir, "app.py", 2))
-			plan.StartCmd = fmt.Sprintf("python %s", filepath.ToSlash(relApp))
-		} else if findFileRecursive(projectDir, "main.py", 2) != "" {
-			relMain, _ := filepath.Rel(projectDir, findFileRecursive(projectDir, "main.py", 2))
-			plan.StartCmd = fmt.Sprintf("python %s", filepath.ToSlash(relMain))
-		} else if findFileRecursive(projectDir, "server.py", 2) != "" {
-			relServer, _ := filepath.Rel(projectDir, findFileRecursive(projectDir, "server.py", 2))
-			plan.StartCmd = fmt.Sprintf("python %s", filepath.ToSlash(relServer))
-		} else if f := findFirstByExtension(projectDir, ".py", 3); f != "" {
-			relPy, _ := filepath.Rel(projectDir, f)
-			plan.StartCmd = fmt.Sprintf("python %s", filepath.ToSlash(relPy))
-		} else {
+		case filesByName["app.py"] != "":
+			plan.StartCmd = fmt.Sprintf("python %s", relSlash(filesByName["app.py"]))
+		case filesByName["main.py"] != "":
+			plan.StartCmd = fmt.Sprintf("python %s", relSlash(filesByName["main.py"]))
+		case filesByName["server.py"] != "":
+			plan.StartCmd = fmt.Sprintf("python %s", relSlash(filesByName["server.py"]))
+		case firstByExt[".py"] != "":
+			plan.StartCmd = fmt.Sprintf("python %s", relSlash(firstByExt[".py"]))
+		default:
 			plan.StartCmd = "python main.py"
 		}
-	} else if compJSON != "" || hasAnyExtensionRecursive(projectDir, ".php", 3) {
+	} else if compJSON != "" || firstByExt[".php"] != "" {
 		plan.Provider = "php"
 		plan.Stack = "php"
 		plan.Port = 80
-		if findFileRecursive(projectDir, "artisan", 2) != "" {
+		if filesByName["artisan"] != "" {
 			plan.DetectedFramework = "laravel"
 			plan.StartCmd = "php artisan serve --host=0.0.0.0 --port=80"
 		} else {
 			plan.StartCmd = "apache2-foreground"
 		}
-	} else if goMod != "" || hasAnyExtensionRecursive(projectDir, ".go", 3) {
+	} else if goMod != "" || firstByExt[".go"] != "" {
 		plan.Provider = "go"
 		plan.Stack = "go"
 		plan.Port = 8080
 		plan.BuildCmd = "go build -o app ."
 		plan.StartCmd = "./app"
-	} else if cargoToml != "" || hasAnyExtensionRecursive(projectDir, ".rs", 3) {
+	} else if cargoToml != "" || firstByExt[".rs"] != "" {
 		plan.Provider = "rust"
 		plan.Stack = "rust"
 		plan.Port = 8080
 		plan.BuildCmd = "cargo build --release"
 		plan.StartCmd = "./target/release/app"
-	} else if gemfile != "" || hasAnyExtensionRecursive(projectDir, ".rb", 3) {
+	} else if gemfile != "" || firstByExt[".rb"] != "" {
 		plan.Provider = "ruby"
 		plan.Stack = "ruby"
 		plan.Port = 3000
 		plan.StartCmd = "bundle exec rackup -o 0.0.0.0 -p 3000"
-	} else if pomXML != "" || hasAnyExtensionRecursive(projectDir, ".java", 3) {
+	} else if pomXML != "" || firstByExt[".java"] != "" {
 		plan.Provider = "java"
 		plan.Stack = "java"
 		plan.Port = 8080
 		plan.StartCmd = "java -jar target/*.jar"
-	} else if hasAnyExtensionRecursive(projectDir, ".js", 3) || hasAnyExtensionRecursive(projectDir, ".ts", 3) || hasAnyExtensionRecursive(projectDir, ".mjs", 3) {
+	} else if firstByExt[".js"] != "" || firstByExt[".ts"] != "" || firstByExt[".mjs"] != "" {
 		plan.Provider = "node"
 		plan.Stack = "node"
 		plan.Port = 3000
-		if findFileRecursive(projectDir, "server.js", 2) != "" {
-			rel, _ := filepath.Rel(projectDir, findFileRecursive(projectDir, "server.js", 2))
-			plan.StartCmd = fmt.Sprintf("node %s", filepath.ToSlash(rel))
-		} else if findFileRecursive(projectDir, "index.js", 2) != "" {
-			rel, _ := filepath.Rel(projectDir, findFileRecursive(projectDir, "index.js", 2))
-			plan.StartCmd = fmt.Sprintf("node %s", filepath.ToSlash(rel))
-		} else if findFileRecursive(projectDir, "app.js", 2) != "" {
-			rel, _ := filepath.Rel(projectDir, findFileRecursive(projectDir, "app.js", 2))
-			plan.StartCmd = fmt.Sprintf("node %s", filepath.ToSlash(rel))
-		} else if f := findFirstByExtension(projectDir, ".js", 3); f != "" {
-			rel, _ := filepath.Rel(projectDir, f)
-			plan.StartCmd = fmt.Sprintf("node %s", filepath.ToSlash(rel))
-		} else {
+		switch {
+		case filesByName["server.js"] != "":
+			plan.StartCmd = fmt.Sprintf("node %s", relSlash(filesByName["server.js"]))
+		case filesByName["index.js"] != "":
+			plan.StartCmd = fmt.Sprintf("node %s", relSlash(filesByName["index.js"]))
+		case filesByName["app.js"] != "":
+			plan.StartCmd = fmt.Sprintf("node %s", relSlash(filesByName["app.js"]))
+		case firstByExt[".js"] != "":
+			plan.StartCmd = fmt.Sprintf("node %s", relSlash(firstByExt[".js"]))
+		default:
 			plan.StartCmd = "node index.js"
 		}
-	} else if indexHTML != "" || hasAnyExtensionRecursive(projectDir, ".html", 3) || hasAnyExtensionRecursive(projectDir, ".htm", 3) {
+	} else if indexHTML != "" || firstByExt[".html"] != "" || firstByExt[".htm"] != "" {
 		plan.Provider = "static"
 		plan.Stack = "static"
 		plan.Port = 80
@@ -784,12 +833,12 @@ func isIgnoredDir(name string) bool {
 
 func findFileRecursive(root, targetName string, maxDepth int) string {
 	var result string
-	_ = filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil || result != "" {
 			return filepath.SkipDir
 		}
-		if info.IsDir() {
-			if isIgnoredDir(info.Name()) {
+		if d.IsDir() {
+			if isIgnoredDir(d.Name()) {
 				return filepath.SkipDir
 			}
 			rel, _ := filepath.Rel(root, p)
@@ -798,7 +847,7 @@ func findFileRecursive(root, targetName string, maxDepth int) string {
 			}
 			return nil
 		}
-		if info.Name() == targetName {
+		if d.Name() == targetName {
 			result = p
 			return filepath.SkipDir
 		}
@@ -809,12 +858,12 @@ func findFileRecursive(root, targetName string, maxDepth int) string {
 
 func findFirstByExtension(root, ext string, maxDepth int) string {
 	var result string
-	_ = filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil || result != "" {
 			return filepath.SkipDir
 		}
-		if info.IsDir() {
-			if isIgnoredDir(info.Name()) {
+		if d.IsDir() {
+			if isIgnoredDir(d.Name()) {
 				return filepath.SkipDir
 			}
 			rel, _ := filepath.Rel(root, p)
@@ -823,36 +872,11 @@ func findFirstByExtension(root, ext string, maxDepth int) string {
 			}
 			return nil
 		}
-		if strings.HasSuffix(info.Name(), ext) {
+		if strings.HasSuffix(d.Name(), ext) {
 			result = p
 			return filepath.SkipDir
 		}
 		return nil
 	})
 	return result
-}
-
-func hasAnyExtensionRecursive(root, ext string, maxDepth int) bool {
-	var found bool
-	_ = filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
-		if err != nil || found {
-			return filepath.SkipDir
-		}
-		if info.IsDir() {
-			if isIgnoredDir(info.Name()) {
-				return filepath.SkipDir
-			}
-			rel, _ := filepath.Rel(root, p)
-			if strings.Count(rel, string(os.PathSeparator)) > maxDepth {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if strings.HasSuffix(info.Name(), ext) {
-			found = true
-			return filepath.SkipDir
-		}
-		return nil
-	})
-	return found
 }

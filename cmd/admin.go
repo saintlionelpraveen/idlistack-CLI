@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/fatih/color"
 	"github.com/idlistack/cli/internal/admin"
@@ -73,7 +74,7 @@ func runAdmin(cmd *cobra.Command, args []string) error {
 	<-sigChan
 
 	fmt.Println("\nStopping Admin Dashboard server...")
-	stopCtx, cancel := context.WithTimeout(context.Background(), 3)
+	stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_ = srv.Stop(stopCtx)
 	ui.Success("Admin Dashboard stopped cleanly.")

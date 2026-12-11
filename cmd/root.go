@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -40,14 +41,8 @@ OCI image builds.`, color.New(color.FgHiCyan, color.Bold).Sprint("🚀 IdliStack
 // and active Teleport namespace-scoped RBAC permissions before running
 // init, up, down, status, logs, or env commands.
 func enforceFrappeAuthMiddleware(cmd *cobra.Command, args []string) error {
-	// Proactively clean up and migrate any legacy .idlistack directory in workspace
-	cwd, _ := os.Getwd()
-	if cwd != "" {
-		_, _ = config.LoadProjectState(cwd)
-	}
-
 	name := cmd.Name()
-	// Exempt login, logout, whoami, auth, version, admin, init, and help
+	// Exempt login, logout, whoami, auth, version, admin, init, saas-serve, tp-signer, and help
 	switch name {
 	case "idlistack", "login", "logout", "whoami", "auth", "admin", "saas-serve", "tp-signer", "version", "help", "init":
 		return nil
@@ -61,7 +56,8 @@ func enforceFrappeAuthMiddleware(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	// Determine target namespace for RBAC verification
+	cwd, _ := os.Getwd()
+	// Determine target namespace for RBAC verification (config.Load also migrates legacy state)
 	projectName := filepath.Base(cwd)
 	targetNamespace := ""
 	if cfg, err := config.Load(cwd); err == nil {
@@ -92,6 +88,16 @@ func enforceFrappeAuthMiddleware(cmd *cobra.Command, args []string) error {
 		ui.Detail("Authenticated via Frappe as %s (Target Namespace: %s)", color.CyanString(creds.User), color.GreenString(targetNamespace))
 	}
 	return nil
+}
+
+// resolveTargetApp resolves the canonical Kubernetes namespace and sanitized app name for a project config.
+func resolveTargetApp(ctx context.Context, cfg *config.Config) (string, string) {
+	namespace := k8s.ResolveNamespace(ctx, cfg.Deploy.Namespace, cfg.Project.Name)
+	appName := k8s.CleanAppName(cfg.Project.Name)
+	if appName == "" || appName == "app" {
+		appName = k8s.CleanAppName(namespace)
+	}
+	return namespace, appName
 }
 
 func Execute() error {

@@ -470,12 +470,12 @@ func TestFrappeM2MDeadlockRetryRedirectAndCLIGuard(t *testing.T) {
 	}
 	h := srv.Handler()
 
-	// Root "/" redirects to "/console" React app when Frappe M2M is configured
+	// Root "/" redirects to "/console?login=1" React app when Frappe M2M is configured
 	rootReq := httptest.NewRequest(http.MethodGet, "/", nil)
 	rootW := httptest.NewRecorder()
 	h.ServeHTTP(rootW, rootReq)
-	if rootW.Code != http.StatusFound || rootW.Header().Get("Location") != "/console" {
-		t.Fatalf("expected 302 redirect to /console, got %d (%s)", rootW.Code, rootW.Header().Get("Location"))
+	if rootW.Code != http.StatusFound || rootW.Header().Get("Location") != "/console?login=1" {
+		t.Fatalf("expected 302 redirect to /console?login=1, got %d (%s)", rootW.Code, rootW.Header().Get("Location"))
 	}
 
 	// Concurrent /auth/me + /apps calls serialize per token, retry QueryDeadlockError, and succeed
@@ -519,5 +519,164 @@ func TestFrappeM2MDeadlockRetryRedirectAndCLIGuard(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(webDir, "main.go"), []byte("package main\nimport \"net/http\"\nfunc main() { _ = http.ListenAndServe(\":8080\", nil) }\n"), 0644)
 	if isNonServerGoCLI(webDir) {
 		t.Fatal("expected net/http Go server not to be flagged as CLI tool")
+	}
+}
+
+func TestRegisterContractValidationAndCacheEviction(t *testing.T) {
+	var mu sync.Mutex
+	var lastRegPayload map[string]interface{}
+	kubeCalls := 0
+	verifyCalls := 0
+	mockKube := "apiVersion: v1\nkind: Config\nclusters:\n- cluster:\n    server: https://10.20.20.197:3026\n"
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "idli_cli.api.auth.m2m_register"):
+			var p map[string]interface{}
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			mu.Lock()
+			lastRegPayload = p
+			mu.Unlock()
+			email, _ := p["email"].(string)
+			if email == "dup@example.com" {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"_server_messages":"[\"{\\\"message\\\": \\\"An account with email <strong>dup@example.com</strong> already exists. Please sign in.\\\"}\"]"}`))
+				return
+			}
+			maxApps := 5
+			if email == "zero@example.com" {
+				maxApps = 0
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"message": map[string]interface{}{
+					"token":      "new-tok-999",
+					"userId":     "u99887766",
+					"email":      email,
+					"role":       "user",
+					"maxApps":    maxApps,
+					"activeApps": 0,
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "idli_cli.api.auth.m2m_verify"):
+			mu.Lock()
+			verifyCalls++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"message": map[string]interface{}{
+					"valid": true, "userId": "u99887766", "email": "new@example.com", "role": "user", "maxApps": 5, "activeApps": 0,
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "idli_cli.api.deploy.request_m2m_kubeconfig"):
+			mu.Lock()
+			kubeCalls++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"message": map[string]interface{}{
+					"kubeconfig":         base64.StdEncoding.EncodeToString([]byte(mockKube)),
+					"namespace":          "saas-u99887766-demo",
+					"userId":             "u99887766",
+					"expires_in_seconds": 600,
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	srv, err := NewServer(ServerConfig{
+		DataDir:   t.TempDir(),
+		FrappeURL: ts.URL,
+		M2MSecret: "m2m-secret-xyz",
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	h := srv.Handler()
+
+	// Seed stale verify, kubeconfig, and store caches for u99887766
+	if _, err := srv.frappe.Verify(context.Background(), "stale-tok"); err != nil {
+		t.Fatalf("seed verify: %v", err)
+	}
+	if _, err := srv.frappe.GetTenantKubeconfig(context.Background(), "u99887766", "stale-tok", "demo", "demo", false, 5); err != nil {
+		t.Fatalf("seed kubeconfig: %v", err)
+	}
+	_ = srv.store.UpsertApp(&AppRecord{OwnerID: "u99887766", OwnerEmail: "new@example.com", AppName: "stale", Slug: "stale", Namespace: "saas-u99887766-stale"})
+
+	// 1. Validation errors before hitting Frappe
+	badEmailReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", strings.NewReader(`{"email":"not-an-email","password":"password1"}`))
+	badEmailW := httptest.NewRecorder()
+	h.ServeHTTP(badEmailW, badEmailReq)
+	if badEmailW.Code != http.StatusBadRequest || !strings.Contains(badEmailW.Body.String(), "invalid email") {
+		t.Fatalf("expected invalid email 400, got (%d): %s", badEmailW.Code, badEmailW.Body.String())
+	}
+
+	shortPwReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", strings.NewReader(`{"email":"a@b.com","password":"123"}`))
+	shortPwW := httptest.NewRecorder()
+	h.ServeHTTP(shortPwW, shortPwReq)
+	if shortPwW.Code != http.StatusBadRequest || !strings.Contains(shortPwW.Body.String(), "at least 6 characters") {
+		t.Fatalf("expected short password 400, got (%d): %s", shortPwW.Code, shortPwW.Body.String())
+	}
+
+	// 2. Duplicate Frappe error propagates cleanly without HTML tags
+	dupReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", strings.NewReader(`{"email":"dup@example.com","password":"password1"}`))
+	dupW := httptest.NewRecorder()
+	h.ServeHTTP(dupW, dupReq)
+	if dupW.Code != http.StatusBadRequest || !strings.Contains(dupW.Body.String(), "already exists") || strings.Contains(dupW.Body.String(), "<strong>") {
+		t.Fatalf("unexpected duplicate error (%d): %s", dupW.Code, dupW.Body.String())
+	}
+
+	// 3. Valid registration passes fullName, returns activeApps: 0, and evicts stale caches
+	regReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", strings.NewReader(`{"email":" New@Example.com ","password":"password1","fullName":"  New User  "}`))
+	regW := httptest.NewRecorder()
+	h.ServeHTTP(regW, regReq)
+	if regW.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on register, got (%d): %s", regW.Code, regW.Body.String())
+	}
+	var regResp map[string]interface{}
+	if err := json.Unmarshal(regW.Body.Bytes(), &regResp); err != nil {
+		t.Fatalf("decode regResp: %v", err)
+	}
+	if regResp["email"] != "new@example.com" || regResp["activeApps"] != float64(0) || regResp["maxApps"] != float64(5) {
+		t.Fatalf("unexpected regResp: %+v", regResp)
+	}
+	mu.Lock()
+	gotFullName := lastRegPayload["full_name"]
+	mu.Unlock()
+	if gotFullName != "New User" {
+		t.Fatalf("expected trimmed full_name 'New User', got %v", gotFullName)
+	}
+	if got := len(srv.store.ListUserApps("u99887766")); got != 0 {
+		t.Fatalf("expected stale store apps evicted on register, got %d", got)
+	}
+	if _, err := srv.frappe.Verify(context.Background(), "stale-tok"); err != nil {
+		t.Fatalf("re-verify failed: %v", err)
+	}
+	if _, err := srv.frappe.GetTenantKubeconfig(context.Background(), "u99887766", "new-tok-999", "demo", "demo", false, 5); err != nil {
+		t.Fatalf("re-fetch kubeconfig failed: %v", err)
+	}
+	if verifyCalls != 2 || kubeCalls != 2 {
+		t.Fatalf("expected stale verify & kubeconfig caches evicted (verifyCalls=%d, kubeCalls=%d)", verifyCalls, kubeCalls)
+	}
+
+	// 4. Explicit maxApps=0 returned from Frappe is preserved (not overwritten by default 5)
+	zeroReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", strings.NewReader(`{"email":"zero@example.com","password":"password1"}`))
+	zeroW := httptest.NewRecorder()
+	h.ServeHTTP(zeroW, zeroReq)
+	if zeroW.Code != http.StatusCreated || !strings.Contains(zeroW.Body.String(), `"maxApps":0`) || !strings.Contains(zeroW.Body.String(), `"activeApps":0`) {
+		t.Fatalf("expected maxApps:0 and activeApps:0, got (%d): %s", zeroW.Code, zeroW.Body.String())
+	}
+
+	// 5. Standalone fallback DashboardHTML contains no API token copy UI
+	standaloneSrv, err := NewServer(ServerConfig{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("standalone NewServer: %v", err)
+	}
+	uiReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	uiW := httptest.NewRecorder()
+	standaloneSrv.Handler().ServeHTTP(uiW, uiReq)
+	if uiW.Code != http.StatusOK || strings.Contains(uiW.Body.String(), "copyToken") || strings.Contains(uiW.Body.String(), "Copy API Token") {
+		t.Fatalf("expected clean fallback HTML without API token UI, status=%d", uiW.Code)
 	}
 }

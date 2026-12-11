@@ -16,6 +16,12 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+var (
+	dockerfileExposeRe = regexp.MustCompile(`(?m)^EXPOSE\s+(\d+)`)
+	tomlPortRe         = regexp.MustCompile(`(?m)^\s*port\s*=\s*(\d+)`)
+	envPortRe          = regexp.MustCompile(`(?m)^\s*(?:PORT|SERVER_PORT|APP_PORT)\s*=\s*(\d+)`)
+)
+
 func finalizePlan(projectDir string, plan *buildplan.Plan, cfg *config.Config) (*buildplan.Plan, error) {
 	applyConfigOverrides(plan, cfg)
 	plan.Normalize()
@@ -63,9 +69,6 @@ func Detect(ctx context.Context, projectDir string, cfg *config.Config, verbose 
 	// ─── Layer 0.5: Dynamic Rules Detection ─────────────────────────
 	layer05Plan, err05 := detectWithRules(projectDir, cfg, verbose)
 
-	// ─── Layer 1: Railpack Detection (Railway primary builder) ─────
-	layerRailpackPlan, errRp := DetectWithRailpack(ctx, projectDir, cfg, verbose)
-
 	// If Layer 0.5 found something and there's also a Dockerfile, prompt the user
 	if layer0Plan != nil && layer05Plan != nil && (cfg == nil || cfg.Build.Provider == "") {
 		if IsInteractiveTerminal() {
@@ -108,6 +111,7 @@ func Detect(ctx context.Context, projectDir string, cfg *config.Config, verbose 
 
 	// Configured Provider wins over everything else
 	if cfg != nil && cfg.Build.Provider != "" {
+		layerRailpackPlan, errRp := DetectWithRailpack(ctx, projectDir, cfg, verbose)
 		if layerRailpackPlan != nil && errRp == nil && layerRailpackPlan.DetectionSource == "railpack" && layerRailpackPlan.Provider == cfg.Build.Provider {
 			return finalizePlan(projectDir, layerRailpackPlan, cfg)
 		}
@@ -126,7 +130,7 @@ func Detect(ctx context.Context, projectDir string, cfg *config.Config, verbose 
 		return finalizePlan(projectDir, configPlan, cfg)
 	}
 
-	// Layer 0.5: Dynamic Rules Detection
+	// Layer 0.5: Dynamic Rules Detection (skip expensive Railpack subprocess when a rule matched)
 	if layer05Plan != nil && err05 == nil {
 		if verbose {
 			ui.Detail("Detected by dynamic rules: %s", color.CyanString(layer05Plan.DetectedFramework))
@@ -135,6 +139,7 @@ func Detect(ctx context.Context, projectDir string, cfg *config.Config, verbose 
 	}
 
 	// Layer 1: Railpack Detection (Primary) & Layer 2: Deep heuristic recursive fallback (Safety net)
+	layerRailpackPlan, errRp := DetectWithRailpack(ctx, projectDir, cfg, verbose)
 	if layerRailpackPlan != nil && errRp == nil {
 		if verbose {
 			if layerRailpackPlan.DetectionSource == "heuristic" {
@@ -341,9 +346,7 @@ func detectDockerAndCompose(projectDir string) (*buildplan.Plan, error) {
 		}
 
 		if data, err := os.ReadFile(filepath.Join(projectDir, foundDockerfile)); err == nil {
-			content := string(data)
-			exposeRe := regexp.MustCompile(`(?m)^EXPOSE\s+(\d+)`)
-			if matches := exposeRe.FindStringSubmatch(content); len(matches) > 1 {
+			if matches := dockerfileExposeRe.FindStringSubmatch(string(data)); len(matches) > 1 {
 				var expPort int
 				fmt.Sscanf(matches[1], "%d", &expPort)
 				if detectedPort == 0 {
@@ -376,8 +379,7 @@ func detectConfigPort(projectDir string) int {
 	tomlFiles, _ := filepath.Glob(filepath.Join(projectDir, "config*.toml"))
 	for _, tf := range tomlFiles {
 		if data, err := os.ReadFile(tf); err == nil {
-			portRe := regexp.MustCompile(`(?m)^\s*port\s*=\s*(\d+)`)
-			if matches := portRe.FindStringSubmatch(string(data)); len(matches) > 1 {
+			if matches := tomlPortRe.FindStringSubmatch(string(data)); len(matches) > 1 {
 				var p int
 				fmt.Sscanf(matches[1], "%d", &p)
 				if p > 0 {
@@ -391,8 +393,7 @@ func detectConfigPort(projectDir string) int {
 	envFiles := []string{".env", ".env.example", ".env.local"}
 	for _, ef := range envFiles {
 		if data, err := os.ReadFile(filepath.Join(projectDir, ef)); err == nil {
-			portRe := regexp.MustCompile(`(?m)^\s*(?:PORT|SERVER_PORT|APP_PORT)\s*=\s*(\d+)`)
-			if matches := portRe.FindStringSubmatch(string(data)); len(matches) > 1 {
+			if matches := envPortRe.FindStringSubmatch(string(data)); len(matches) > 1 {
 				var p int
 				fmt.Sscanf(matches[1], "%d", &p)
 				if p > 0 {

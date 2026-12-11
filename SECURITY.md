@@ -31,7 +31,7 @@ Instead, please report security vulnerabilities privately via one of the followi
 
 To help us triage and resolve the issue quickly, please include:
 - **Type of issue** (e.g., privilege escalation in `install.sh` / sudoers, container build injection, Kubernetes RBAC bypass, OIDC token handling, dashboard SSE/API exposure, or secret leakage).
-- **Affected component(s)** and source file paths (e.g., `internal/k8s/deployer.go`, `internal/auth/`, `internal/dashboard/server.go`, `install.sh`).
+- **Affected component(s)** and source file paths (e.g., `internal/k8s/deployer.go`, `internal/auth/`, `internal/saas/server.go`, `install.sh`).
 - **Affected version(s)** (output of `idlistack version`).
 - **Step-by-step reproduction instructions** or a minimal proof-of-concept (PoC).
 - **Impact assessment** (what an attacker could achieve and under what prerequisites).
@@ -47,5 +47,5 @@ To help us triage and resolve the issue quickly, please include:
 ## Security Best Practices for Users
 
 - **Protect Kubernetes Secrets:** Never commit `.idlistack/` build state or raw production secrets to version control. Use `idlistack env set KEY=VALUE` to store encrypted secrets in Kubernetes rather than hardcoding them in `idlistack.toml`.
-- **Dashboard Binding:** By default, `idlistack status` binds the web dashboard to `127.0.0.1:4200` (localhost only). Do not expose the dashboard port directly to public networks without an authenticated reverse proxy.
+- **Admin Console Binding:** By default, `idlistack admin` binds the admin console to port `4202`. Do not expose the admin port directly to public networks without an authenticated reverse proxy.
 - **Verify Installer Integrity:** Inspect `install.sh` before running it with `sudo` in production environments.

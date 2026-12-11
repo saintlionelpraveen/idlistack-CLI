@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -29,11 +30,6 @@ type K8sManager struct {
 	registryToken string
 	nsLocksMu     sync.Mutex
 	nsLocks       map[string]*sync.Mutex
-}
-
-// NewK8sManager creates a tenant-isolated K8s deployer.
-func NewK8sManager(appsDomain string) *K8sManager {
-	return NewK8sManagerWithM2M(appsDomain, nil, 5)
 }
 
 // NewK8sManagerWithM2M creates a K8s deployer backed by Frappe + Teleport M2M kubeconfigs.
@@ -550,8 +546,13 @@ metadata:
 type: Opaque
 stringData:
 `, p.Slug, ns))
-		for k, v := range mergedEnv {
-			manifests.WriteString(fmt.Sprintf("  %s: %s\n", k, yamlQuote(v)))
+		envKeys := make([]string, 0, len(mergedEnv))
+		for k := range mergedEnv {
+			envKeys = append(envKeys, k)
+		}
+		sort.Strings(envKeys)
+		for _, k := range envKeys {
+			manifests.WriteString(fmt.Sprintf("  %s: %s\n", k, yamlQuote(mergedEnv[k])))
 		}
 
 		imagePullSecretsSection := ""
@@ -890,8 +891,13 @@ metadata:
 type: Opaque
 stringData:
 `, rec.Slug, rec.Namespace))
-	for k, v := range merged {
-		sb.WriteString(fmt.Sprintf("  %s: %s\n", k, yamlQuote(v)))
+	envKeys := make([]string, 0, len(merged))
+	for k := range merged {
+		envKeys = append(envKeys, k)
+	}
+	sort.Strings(envKeys)
+	for _, k := range envKeys {
+		sb.WriteString(fmt.Sprintf("  %s: %s\n", k, yamlQuote(merged[k])))
 	}
 
 	tok := ""

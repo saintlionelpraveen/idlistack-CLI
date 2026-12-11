@@ -1,5 +1,7 @@
-# IdliStack Local Project State
+# IdliStack Local Project State & Build Output
 .idlistack/
+.Dockerfile.idlistack
+bin/
 
 # Release & GoReleaser Artifacts
 dist/

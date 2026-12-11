@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/fatih/color"
 	"github.com/idlistack/cli/internal/auth"
@@ -55,64 +56,13 @@ func runInit(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	// Clean up any legacy directory & toml
-	_ = os.RemoveAll(filepath.Join(cwd, ".idlistack"))
-	_ = os.Remove(filepath.Join(cwd, "idlistack.toml"))
-
-	// Dynamically determine target namespace from active kubecontext or fallback to project name
-	targetNS := k8s.ResolveNamespace(cmd.Context(), "", projectName)
-
-	// Create project state (.idlistack.json)
-	projectState := &config.ProjectState{
-		Version:     "1.0",
-		ProjectName: projectName,
-		ProjectDir:  cwd,
-		Namespace:   targetNS,
-		Project: config.ProjectConfig{
-			Name: projectName,
-		},
-		Deploy: config.DeployConfig{
-			Namespace:       targetNS,
-			Replicas:        0, // 0 = dynamically sized across cluster workers
-			HealthCheckPath: "/health",
-		},
-	}
-
-	// Attempt detection to auto-populate the config
-	ui.Info("Detecting application for initial configuration...")
-	plan, _ := detect.Detect(cmd.Context(), cwd, nil, false)
-	if plan != nil {
-		ui.Success(fmt.Sprintf("Detected %s application", color.CyanString(plan.Provider)))
-		projectState.Plan = plan
-		projectState.Build = config.BuildConfig{
-			Provider:      plan.Provider,
-			Runtime:       plan.Runtime,
-			PreInstallCmd: plan.PreInstallCmd,
-			InstallCmd:    plan.InstallCmd,
-			BuildCmd:      plan.BuildCmd,
-			StartCmd:      plan.StartCmd,
-		}
-		if plan.Port > 0 {
-			projectState.Deploy.Port = plan.Port
-		}
-		if len(plan.Dependencies) > 0 {
-			projectState.Deploy.Dependencies = plan.Dependencies
-		}
-	}
-
-	if err := config.SaveProjectState(cwd, projectState); err != nil {
-		return fmt.Errorf("failed to write %s: %w", config.ProjectStateFileName, err)
-	}
-
-	// Append to project .gitignore if it exists
-	projectGitignore := filepath.Join(cwd, ".gitignore")
-	if f, err := os.OpenFile(projectGitignore, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); err == nil {
-		defer f.Close()
-		f.WriteString("\n# IdliStack\n.idlistack.json\n.idlistack/\nidlistack.toml\n")
+	projectState, err := initializeProjectState(cmd.Context(), cwd, projectName, true)
+	if err != nil {
+		return err
 	}
 
 	if creds, _ := auth.LoadCredentials(); creds != nil && creds.User != "" {
-		ui.Detail("Configured for deployment to namespace %s (User: %s)", color.CyanString(targetNS), color.CyanString(creds.User))
+		ui.Detail("Configured for deployment to namespace %s (User: %s)", color.CyanString(projectState.Namespace), color.CyanString(creds.User))
 	}
 
 	ui.Success(fmt.Sprintf("Project %s initialized!", color.CyanString(projectName)))
@@ -134,12 +84,21 @@ func EnsureProjectInitialized(ctx context.Context, cwd string) (*config.Config, 
 	projectName := filepath.Base(cwd)
 	ui.Info(fmt.Sprintf("Auto-initializing project %s (zero configuration)...", color.CyanString(projectName)))
 
+	projectState, err := initializeProjectState(ctx, cwd, projectName, false)
+	if err != nil {
+		return nil, fmt.Errorf("failed to save project state: %w", err)
+	}
+
+	ui.Success(fmt.Sprintf("✓ Initialized %s configuration", color.CyanString(config.ProjectStateFileName)))
+	return projectState.ToConfig(), nil
+}
+
+func initializeProjectState(ctx context.Context, cwd, projectName string, logDetection bool) (*config.ProjectState, error) {
 	// Clean up any legacy directory & toml
 	_ = os.RemoveAll(filepath.Join(cwd, ".idlistack"))
 	_ = os.Remove(filepath.Join(cwd, "idlistack.toml"))
 
 	targetNS := k8s.ResolveNamespace(ctx, "", projectName)
-
 	projectState := &config.ProjectState{
 		Version:     "1.0",
 		ProjectName: projectName,
@@ -155,8 +114,14 @@ func EnsureProjectInitialized(ctx context.Context, cwd string) (*config.Config, 
 		},
 	}
 
+	if logDetection {
+		ui.Info("Detecting application for initial configuration...")
+	}
 	plan, _ := detect.Detect(ctx, cwd, nil, false)
 	if plan != nil {
+		if logDetection {
+			ui.Success(fmt.Sprintf("Detected %s application", color.CyanString(plan.Provider)))
+		}
 		projectState.Plan = plan
 		projectState.Build = config.BuildConfig{
 			Provider:      plan.Provider,
@@ -173,16 +138,21 @@ func EnsureProjectInitialized(ctx context.Context, cwd string) (*config.Config, 
 			projectState.Deploy.Dependencies = plan.Dependencies
 		}
 	}
+
 	if err := config.SaveProjectState(cwd, projectState); err != nil {
-		return nil, fmt.Errorf("failed to save project state: %w", err)
+		return nil, fmt.Errorf("failed to write %s: %w", config.ProjectStateFileName, err)
 	}
+	appendIdlistackGitignore(cwd)
+	return projectState, nil
+}
 
-	// Append to project .gitignore if it exists
-	if f, err := os.OpenFile(filepath.Join(cwd, ".gitignore"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); err == nil {
+func appendIdlistackGitignore(cwd string) {
+	gitignorePath := filepath.Join(cwd, ".gitignore")
+	if raw, err := os.ReadFile(gitignorePath); err == nil && strings.Contains(string(raw), ".idlistack.json") {
+		return
+	}
+	if f, err := os.OpenFile(gitignorePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); err == nil {
 		defer f.Close()
-		f.WriteString("\n# IdliStack\n.idlistack.json\n.idlistack/\nidlistack.toml\n")
+		_, _ = f.WriteString("\n# IdliStack\n.idlistack.json\n.idlistack/\nidlistack.toml\n")
 	}
-
-	ui.Success(fmt.Sprintf("✓ Initialized %s configuration", color.CyanString(config.ProjectStateFileName)))
-	return projectState.ToConfig(), nil
 }

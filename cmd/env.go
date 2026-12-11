@@ -8,7 +8,6 @@ import (
 	"github.com/fatih/color"
 	"github.com/idlistack/cli/internal/auth"
 	"github.com/idlistack/cli/internal/config"
-	"github.com/idlistack/cli/internal/k8s"
 	"github.com/idlistack/cli/internal/ui"
 	"github.com/spf13/cobra"
 )
@@ -52,15 +51,11 @@ func runEnvSet(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	namespace := k8s.ResolveNamespace(ctx, cfg.Deploy.Namespace, cfg.Project.Name)
-	appName := k8s.CleanAppName(cfg.Project.Name)
-	if appName == "" || appName == "app" {
-		appName = k8s.CleanAppName(namespace)
-	}
+	namespace, appName := resolveTargetApp(ctx, cfg)
 	secretName := fmt.Sprintf("%s-env", appName)
 
 	// Parse KEY=VALUE pairs
-	literals := []string{}
+	literals := make([]string, 0, len(args))
 	for _, arg := range args {
 		if !strings.Contains(arg, "=") {
 			return fmt.Errorf("invalid format: %s (expected KEY=VALUE)", arg)
@@ -68,15 +63,9 @@ func runEnvSet(cmd *cobra.Command, args []string) error {
 		literals = append(literals, fmt.Sprintf("--from-literal=%s", arg))
 	}
 
-	// Ensure namespace exists if isolated local namespace
-	if strings.HasPrefix(namespace, "idlistack-") && !k8s.IsClusterRemote(ctx) {
-		auth.KubectlCommand(ctx, "create", "namespace", namespace, "--dry-run=client", "-o", "yaml").
-			Output()
-	}
-
 	// Create or update the secret
 	deleteArgs := []string{"delete", "secret", secretName, "-n", namespace, "--ignore-not-found"}
-	auth.KubectlCommand(ctx, deleteArgs...).Run()
+	_ = auth.KubectlCommand(ctx, deleteArgs...).Run()
 
 	createArgs := append([]string{"create", "secret", "generic", secretName, "-n", namespace}, literals...)
 	createCmd := auth.KubectlCommand(ctx, createArgs...)
@@ -100,11 +89,7 @@ func runEnvList(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	namespace := k8s.ResolveNamespace(cmd.Context(), cfg.Deploy.Namespace, cfg.Project.Name)
-	appName := k8s.CleanAppName(cfg.Project.Name)
-	if appName == "" || appName == "app" {
-		appName = k8s.CleanAppName(namespace)
-	}
+	namespace, appName := resolveTargetApp(cmd.Context(), cfg)
 	secretName := fmt.Sprintf("%s-env", appName)
 
 	getCmd := auth.KubectlCommand(cmd.Context(), "get", "secret", secretName,

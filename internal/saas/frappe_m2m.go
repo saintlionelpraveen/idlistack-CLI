@@ -6,8 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -129,6 +131,19 @@ func (c *FrappeM2MClient) callOnce(ctx context.Context, method string, payload i
 	return nil
 }
 
+var (
+	htmlTagRe       = regexp.MustCompile(`<[^>]+>`)
+	frappeExcPrefRe = regexp.MustCompile(`^(?:[a-zA-Z_][\w.]*\.)?(?:ValidationError|DuplicateEntryError|AuthenticationError|PermissionError|DoesNotExistError):\s*`)
+)
+
+func cleanFrappeErrorText(raw string) string {
+	s := htmlTagRe.ReplaceAllString(raw, " ")
+	s = html.UnescapeString(s)
+	s = strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
+	s = frappeExcPrefRe.ReplaceAllString(s, "")
+	return strings.TrimSpace(s)
+}
+
 func parseFrappeError(body []byte, code int) string {
 	var raw struct {
 		ServerMessages string `json:"_server_messages"`
@@ -143,16 +158,25 @@ func parseFrappeError(body []byte, code int) string {
 					Message string `json:"message"`
 				}
 				if json.Unmarshal([]byte(outer[0]), &inner) == nil && inner.Message != "" {
-					return inner.Message
+					if cleaned := cleanFrappeErrorText(inner.Message); cleaned != "" {
+						return cleaned
+					}
 				}
-				return outer[0]
+				if cleaned := cleanFrappeErrorText(outer[0]); cleaned != "" {
+					return cleaned
+				}
 			}
 		}
 		if raw.Message != "" {
-			return raw.Message
+			if cleaned := cleanFrappeErrorText(raw.Message); cleaned != "" {
+				return cleaned
+			}
 		}
 		if raw.Exception != "" {
-			return raw.Exception
+			firstLine := strings.SplitN(strings.TrimSpace(raw.Exception), "\n", 2)[0]
+			if cleaned := cleanFrappeErrorText(firstLine); cleaned != "" {
+				return cleaned
+			}
 		}
 	}
 	return fmt.Sprintf("frappe error (%d): %s", code, strings.TrimSpace(string(body)))
@@ -160,30 +184,54 @@ func parseFrappeError(body []byte, code int) string {
 
 // FrappeAuthResult holds user & session token issued by Frappe.
 type FrappeAuthResult struct {
-	Token  string `json:"token"`
-	UserID string `json:"userId"`
-	Email  string `json:"email"`
-	Role   string `json:"role"`
+	Token      string `json:"token"`
+	UserID     string `json:"userId"`
+	Email      string `json:"email"`
+	Role       string `json:"role"`
+	MaxApps    *int   `json:"maxApps,omitempty"`
+	ActiveApps *int   `json:"activeApps,omitempty"`
 }
 
-// Register creates a user in Frappe & Teleport via M2M.
+// Register creates a user in Frappe & Teleport via M2M and evicts any stale cache entries for that user ID.
 func (c *FrappeM2MClient) Register(ctx context.Context, email, password, fullName string) (*FrappeAuthResult, error) {
+	email = normalizeEmail(email)
+	fullName = strings.TrimSpace(fullName)
+	if !emailRe.MatchString(email) {
+		return nil, fmt.Errorf("invalid email address")
+	}
+	if len(password) < 6 {
+		return nil, fmt.Errorf("password must be at least 6 characters")
+	}
+
 	var res FrappeAuthResult
-	err := c.call(ctx, "idli_cli.api.auth.m2m_register", map[string]interface{}{
+	if err := c.call(ctx, "idli_cli.api.auth.m2m_register", map[string]interface{}{
 		"email":     email,
 		"password":  password,
 		"full_name": fullName,
-	}, &res)
-	return &res, err
+	}, &res); err != nil {
+		return nil, err
+	}
+	if res.Token == "" || res.UserID == "" {
+		return nil, fmt.Errorf("incomplete registration response from identity server")
+	}
+	if res.Email == "" {
+		res.Email = email
+	}
+	c.EvictCache(res.UserID)
+	return &res, nil
 }
 
 // Login authenticates an existing Frappe user via M2M.
 func (c *FrappeM2MClient) Login(ctx context.Context, email, password string) (*FrappeAuthResult, error) {
+	email = normalizeEmail(email)
 	var res FrappeAuthResult
 	err := c.call(ctx, "idli_cli.api.auth.m2m_login", map[string]interface{}{
 		"email":    email,
 		"password": password,
 	}, &res)
+	if err == nil && res.UserID != "" {
+		c.EvictVerifyCache(res.UserID)
+	}
 	return &res, err
 }
 
@@ -265,6 +313,7 @@ func (c *FrappeM2MClient) Verify(ctx context.Context, token string) (*User, erro
 		for k, v := range c.verifyCache {
 			if now.After(v.expiresAt) {
 				delete(c.verifyCache, k)
+				delete(c.verifyLocks, k)
 			}
 		}
 	}
@@ -272,6 +321,21 @@ func (c *FrappeM2MClient) Verify(ctx context.Context, token string) (*User, erro
 	c.verifyMu.Unlock()
 
 	return u, nil
+}
+
+// EvictVerifyCache removes cached session verification entries for userID while preserving kubeconfig cache.
+func (c *FrappeM2MClient) EvictVerifyCache(userID string) {
+	if c == nil || userID == "" {
+		return
+	}
+	c.verifyMu.Lock()
+	for k, v := range c.verifyCache {
+		if v.user == nil || v.user.ID == userID {
+			delete(c.verifyCache, k)
+			delete(c.verifyLocks, k)
+		}
+	}
+	c.verifyMu.Unlock()
 }
 
 // EvictCache removes any cached kubeconfig and verify state for userID.
@@ -283,13 +347,7 @@ func (c *FrappeM2MClient) EvictCache(userID string) {
 	delete(c.cache, userID)
 	c.cacheMu.Unlock()
 
-	c.verifyMu.Lock()
-	for k, v := range c.verifyCache {
-		if v.user == nil || v.user.ID == userID {
-			delete(c.verifyCache, k)
-		}
-	}
-	c.verifyMu.Unlock()
+	c.EvictVerifyCache(userID)
 }
 
 // GetTenantKubeconfig fetches (or returns cached in-RAM) short-lived Teleport Proxy
